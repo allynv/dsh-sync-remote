@@ -31,6 +31,7 @@
 - 客户端测试新增断言：注册到扩展点、`id` / `order` / `label` 正确。
 - 兼容回退：`src/client.ts` 的 `MERGE_INTO_REMOTE_CONNECTION = false` 可恢复独立导航项（用于没有 `remote-connection` 的 profile）。
 - 兼容当前 DSH（0.2.3-alpha.4）：`connection.authenticatedUrl` 已不存在，改为通过 `webserver/entry-url` 事件读取启动令牌；获取失败时不再抛错（此前会连带让设置接口返回 404，页面顶部报错）。
+- 隧道状态行只显示状态与重试次数，不再显示 VPS 地址/端口与本机目标（完整目标仍在隧道配置与折叠的「等价命令」里），减少截图或共享屏幕时的信息暴露。
 
 ### 升级注意
 

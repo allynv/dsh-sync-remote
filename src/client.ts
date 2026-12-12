@@ -1477,7 +1477,6 @@ window.__ModuleLoader__.load({
           facts.push(h('div', { className: 'sr-fact', key: 'tn' }, [
             h('span', { className: 'sr-dot' + (tunnel.state === 'listening' ? ' ok' : ' bad') }),
             h('span', null, t('tunnel') + ': ' + stateText
-              + (tunnel.remote === null ? '' : ' → ' + tunnel.remote)
               + ' · ' + String(tunnel.attempts) + '×'
               + countdown),
           ]))
