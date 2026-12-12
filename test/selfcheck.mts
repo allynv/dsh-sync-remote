@@ -1747,7 +1747,7 @@ await check('the login page and its script are served with a policy', async () =
     assert.equal(text.includes('/auth?token'), false, `${what} must not name the enrollment path`)
     assert.equal(text.includes('one-time enrollment link'), false, `${what} must not say where a link comes from`)
     assert.equal(text.includes('注册链接'), false, `${what} must not mention an enrollment link`)
-    assert.equal(text.includes('生成注册二维码'), false, `${what} must not point at the mint button`)
+    assert.equal(text.includes('生成注册二维码') || text.includes('注册设备二维码'), false, `${what} must not point at the mint button`)
   }
   // And it still says the true, useful thing: this gateway is not open yet.
   assert.match(script.body, /还没有注册任何设备/u)

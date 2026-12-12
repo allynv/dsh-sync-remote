@@ -150,6 +150,9 @@ const form = {
 const formListeners: (() => void)[] = []
 
 let section: (() => AnyElement) | null = null
+/** The slot this page registered into, and the spec it registered with. */
+let registeredSlot: string | null = null
+let registeredSpec: Record<string, any> = {}
 let statusPayload: Record<string, any> = {}
 /** Every path the page fetched, so an action can be proven to have called its route. */
 const fetchedPaths: string[] = []
@@ -177,8 +180,12 @@ const ctx = {
     },
   },
   slots: {
-    inject: (_name: string, factory: () => unknown) => factory(),
-    register: (_spec: unknown, component: () => AnyElement) => { section = component; return () => {} },
+    inject: (name: string, factory: () => unknown) => { registeredSlot = name; return factory() },
+    register: (spec: unknown, component: () => AnyElement) => {
+      registeredSpec = spec as Record<string, any>
+      section = component
+      return () => {}
+    },
   },
   configForms: { get: () => form },
 }
@@ -348,6 +355,15 @@ assert.deepEqual(plugin.inject, ['slots', 'locale', 'configForms'])
 // ---------------------------------------------------------------------------
 // Checks
 // ---------------------------------------------------------------------------
+
+await check('the page renders inside the shipped Remote connection settings page', () => {
+  assert.equal(registeredSlot, 'settings.remoteConnection.extensions')
+  assert.equal(registeredSpec.name, 'settings.remoteConnection.extensions')
+  assert.equal(registeredSpec.id, 'sync-remote')
+  assert.equal(registeredSpec.order, 25)
+  assert.equal(typeof registeredSpec.label, 'function')
+  assert.ok((registeredSpec.label as () => string)().length > 0, 'the slot label is empty')
+})
 
 await check('the dictionaries carry identical key sets', () => {
   const zh = dictionaries['dsh-sync-remote'] ?? {}

@@ -300,9 +300,9 @@ try {
   // leave this process with no listener at all.
   const designed = 'Note that the gateway deliberately does not listen when (a) the tunnel configuration has never passed 「测试连接 / Test connection」, '
     + 'or (b) DSH was started without --trusted-host, so its fence refuses this Host. '
-    + 'Settings → 远程访问 / Remote access names which one it is; fix that, then run this script again.'
+    + 'Settings → 远程连接 → 远程访问 / Settings → Remote connection → Remote access names which one it is; fix that, then run this script again.'
   fatal(`Cannot continue: ${missing}the passkey gateway on ${gatewayAuthority} did not report its state (${reasonFor(error)}). `
-    + 'Check --port, and read the port and public origin the running gateway resolved — and whether it is serving at all — in Settings → 远程访问 / Remote access.\n'
+    + 'Check --port, and read the port and public origin the running gateway resolved — and whether it is serving at all — in Settings → 远程连接 → 远程访问 / Settings → Remote connection → Remote access.\n'
     + designed)
 }
 
@@ -350,7 +350,7 @@ await check('the passkey gateway reports the deployment it serves', () => {
     const why = tunnel.state === 'blocked'
       ? 'the GUI refused the public Host, so the plugin opened no tunnel; restart dsh web with --trusted-host'
       : tunnel.state === 'untested'
-        ? 'this tunnel configuration has not been verified; open Settings → Remote access and press 「测试连接 / Test connection」'
+        ? 'this tunnel configuration has not been verified; open Settings → Remote connection → Remote access and press 「测试连接 / Test connection」'
         : (tunnel.lastError ?? 'no error reported')
     throw new Error(`the tunnel is ${tunnel.state} (${why}); a configured tunnel must be listening`)
   }
@@ -415,7 +415,7 @@ await check('a refused fence means no listener, not a broken login page', async 
   }
   if (fence.status === 401 && state !== 'listening' && state !== 'disabled') {
     const hint = state === 'untested'
-      ? 'run the connection test in Settings → Remote access; a configuration is only dialed once a test has proven it'
+      ? 'run the connection test in Settings → Remote connection → Remote access; a configuration is only dialed once a test has proven it'
       : (tunnel?.lastError ?? 'no error reported')
     throw new Error(`the fence accepts ${publicAuthority} (401) but the tunnel is ${state}: the public entry point should be up (${hint})`)
   }
@@ -452,7 +452,7 @@ await check('the ceremony endpoints match the current enrollment state', async (
   if (options.status !== 400 || !options.body.includes('no passkey is registered')) {
     throw new Error(`authentication options → ${String(options.status)} ${JSON.stringify(options.body.slice(0, 80))}; expected 400 until a passkey is enrolled`)
   }
-  return 'not enrolled yet: mint a one-time link in Settings → Remote access and register a device'
+  return 'not enrolled yet: mint a one-time link in Settings → Remote connection → Remote access and register a device'
 })
 
 await check('the status endpoint answers only for the read-only token', async () => {
@@ -516,7 +516,7 @@ if (!publicChecks) {
   skip('the public status endpoint refuses a remote caller', '--local was passed')
   skip('the settings status route refuses a remote caller to the gate', '--local was passed')
 } else if (isLoopbackAuthority(publicAuthority)) {
-  skip('the public-leg checks', `the discovered origin ${publicOrigin} is loopback, so there is no public leg to test; re-run once the deployment names its real hostname in Settings → Remote access`)
+  skip('the public-leg checks', `the discovered origin ${publicOrigin} is loopback, so there is no public leg to test; re-run once the deployment names its real hostname in Settings → Remote connection → Remote access`)
 } else {
   await check('the public origin answers over HTTPS', async () => {
     const response = await publicRequest(publicOrigin, '/signin', { accept: 'text/html' })
@@ -581,17 +581,17 @@ if (!publicChecks) {
 
 const enrollFile = join(dirname(stateFile), 'enroll-url.txt')
 console.log('\n— still manual, because it needs an authenticator or a second device —')
-console.log('  0. Open Settings → 远程访问 / Remote access in the GUI.')
+console.log('  0. Open Settings → 远程连接 → 远程访问 / Settings → Remote connection → Remote access in the GUI.')
 console.log('     expect: the panel names the public origin, the tunnel port, and the local DSH Web port,')
 console.log('             shows the read-only derived values (bind 127.0.0.1, the state file, the RP ID),')
 console.log('             reports the tunnel\'s state, and lists the devices already registered.')
 if (report.enrolled) {
   console.log(`  1. ${String(report.passkeyCount)} passkey(s) are already registered. To add another device,`)
-  console.log('     press 生成注册二维码 / Mint enrollment link in that page and scan the QR on the new device.')
+  console.log('     press 注册设备二维码 / Device registration QR in that page and scan the QR on the new device.')
   console.log('     expect: the link works for exactly one registration and then expires; a second scan is refused.')
 } else {
-  console.log('  1. No passkey is registered yet. Press 生成注册二维码 / Mint enrollment link in')
-  console.log('     Settings → Remote access, then scan the QR (or open the link it shows) on the device you will use.')
+  console.log('  1. No passkey is registered yet. Press 注册设备二维码 / Device registration QR in')
+  console.log('     Settings → Remote connection → Remote access, then scan the QR (or open the link it shows) on the device you will use.')
   console.log('     expect: the browser offers fingerprint / face / PIN, then lands in DSH. The link works once')
   console.log('             and expires, so a second device needs a freshly minted link.')
   if (report.enrollmentPending) console.log('     a one-time link is pending right now, until it is used or it expires.')
@@ -606,7 +606,7 @@ console.log('     expect: HttpOnly, Secure, SameSite=Strict, name dsh-gw-session
 console.log('  5. Break the network to the VPS for a minute and restore it.')
 console.log('     expect: the dsh log shows "tunnel lost … reconnecting in … ms" and then "listening …" again.')
 console.log('  6. Point the tunnel\'s privateKeyFile at the wrong file, or its user at a wrong name, in')
-console.log('     Settings → Remote access, and read the dsh log.')
+console.log('     Settings → Remote connection → Remote access, and read the dsh log.')
 console.log('     expect: a clear authentication failure and NO endless reconnect loop.')
 
 const verdict = failures === 0 ? 'PASS' : 'FAIL'

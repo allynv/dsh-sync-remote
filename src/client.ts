@@ -278,13 +278,13 @@ interface ReactApi {
   useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
 }
 
-/** One settings section as the Client's `slots` service takes it. */
-interface SettingsSectionSpec {
+/** One Client slot registration as the `slots` service takes it. */
+interface SlotSpec {
   name: string
   id: string
-  order: number
-  label: () => string
-  locale: string
+  order?: number
+  label?: () => string
+  locale?: string
 }
 
 /** The Client services this page asks for. */
@@ -296,7 +296,7 @@ interface PluginContext {
   }
   slots: {
     inject(name: string, factory: () => unknown): unknown
-    register(spec: SettingsSectionSpec, component: () => ReactElement): unknown
+    register(spec: SlotSpec, component: () => ReactElement): unknown
   }
   configForms: {
     get(namespace: string): ConfigForm
@@ -311,6 +311,17 @@ window.__ModuleLoader__.load({
 
     /** The settings namespace: this plugin row's id. */
     const NS = 'dsh-sync-remote'
+    /**
+     * Whether this page renders inside the shipped Remote connection settings
+     * page instead of owning a settings navigation entry of its own.
+     *
+     * That page already carries DSH's own QR login, login link, and pairing
+     * approval, so the tunnel and its passkey devices belong beside them rather
+     * than in a second, similarly named section. Flip to false to return to a
+     * standalone `settings.section` entry (for a profile without
+     * `remote-connection`).
+     */
+    const MERGE_INTO_REMOTE_CONNECTION = true
     /** The Host half's routes. */
     const STATUS_PATH = '/api/sync-remote.state'
     const MINT_PATH = '/api/sync-remote.enroll.mint'
@@ -322,8 +333,8 @@ window.__ModuleLoader__.load({
 
     const zh = {
       nav: '远程访问',
-      title: '远程访问（dsh-sync-remote）',
-      intro: '通过 VPS 的反向 SSH 隧道，把本机 DSH Web 发布到公网域名，入口由 Passkey 保护。保存后插件行立即重启：网关与隧道按新值重新绑定。配置只保存在这里（profile 补丁），不读也不写任何环境变量。',
+      title: '公网入口（隧道 + Passkey）',
+      intro: '这里管理本插件的公网入口：经 VPS 反向 SSH 隧道发布，入口由 Passkey 保护，与上方 DSH 自带的登录凭据互相独立。保存后插件行立即重启，网关与隧道按新值重新绑定；配置只保存在 profile 补丁里。',
       refresh: '刷新状态',
       save: '保存并应用',
       saving: '保存中…',
@@ -419,10 +430,11 @@ window.__ModuleLoader__.load({
       infoSshNone: '隧道未启用（填好 VPS 地址、SSH 用户与私钥后自动启用）',
       forget: '重新信任',
       forgetDone: '已清除固定的主机密钥，隧道正在重新连接并重新固定。',
-      enrollTitle: '注册新设备',
+      enrollTitle: 'Passkey 设备（公网入口）',
       enrollHintEmpty: '还没有任何设备。用手机扫下面的二维码即可注册（指纹/面容/PIN）。',
       enrollHintMore: '要再给一台设备注册，生成一个一次性链接，用那台设备扫码。',
-      mint: '生成注册二维码',
+      enrollScope: '此二维码用于注册这台设备的 Passkey，供公网入口使用；它不是 DSH 登录凭据。',
+      mint: '注册设备二维码',
       mintAgain: '重新生成',
       minting: '生成中…',
       minted: '已生成一次性链接：只能用一次，扫码完成注册后立即失效。',
@@ -467,8 +479,8 @@ window.__ModuleLoader__.load({
 
     const en = {
       nav: 'Remote access',
-      title: 'Remote access (dsh-sync-remote)',
-      intro: 'Publishes this machine’s DSH Web GUI on a public domain through a reverse SSH tunnel to a VPS, gated by a passkey. Saving restarts the plugin row: the gateway and tunnel rebind to the new values. Everything is stored here (the profile patch); no environment variable is read or written.',
+      title: 'Public entry (tunnel + passkey)',
+      intro: 'Everything here configures this plugin’s public entry: it publishes through a reverse SSH tunnel to a VPS and gates the entry with a passkey, independent of the DSH sign-in credentials above. Saving restarts the plugin row so the gateway and tunnel rebind; the configuration lives only in the profile patch.',
       refresh: 'Refresh',
       save: 'Save and apply',
       saving: 'Saving…',
@@ -564,10 +576,11 @@ window.__ModuleLoader__.load({
       infoSshNone: 'the tunnel is off (it turns itself on once host, SSH user, and key are filled in)',
       forget: 'Trust again',
       forgetDone: 'The pinned host key was cleared; the tunnel is reconnecting and will pin again.',
-      enrollTitle: 'Enroll a device',
+      enrollTitle: 'Passkey devices (public entry)',
       enrollHintEmpty: 'No device yet. Scan the code below with a phone to register (fingerprint / face / PIN).',
       enrollHintMore: 'To register another device, mint a one-time link and scan it with that device.',
-      mint: 'Mint enrollment QR',
+      enrollScope: 'This QR registers a passkey for this device on the public entry; it is not a DSH sign-in credential.',
+      mint: 'Device registration QR',
       mintAgain: 'Mint a new one',
       minting: 'Minting…',
       minted: 'One-time link minted: it works for a single registration, then it is dead.',
@@ -615,7 +628,7 @@ window.__ModuleLoader__.load({
         zh: '基本',
         en: 'Basics',
         fields: [
-          { path: 'publicOrigin', kind: 'text', required: true, zh: '公网地址', en: 'Public origin', hint: '必填：浏览器访问的 origin，例如 https://dsh.example.com', placeholder: 'https://dsh.example.com' },
+          { path: 'publicOrigin', kind: 'text', required: true, zh: '公网地址', en: 'Public origin', hint: '必填：浏览器访问的 origin，例如 https://dsh.example.com；须与上方 DSH「访问地址」的域名一致', placeholder: 'https://dsh.example.com' },
           { path: 'serverPort', kind: 'number', min: 1, max: 65535, required: true, zh: '服务端端口（VPS 穿透监听）', en: 'Server port (VPS tunnel listener)', hint: '必填：VPS 上以 127.0.0.1:<这个端口> 监听转发，Nginx 反代到这里；本机网关也用同一个端口（所以 ssh -R 两端一致）', placeholder: '3090' },
           { path: 'clientPort', kind: 'number', min: 1, max: 65535, required: true, zh: '客户端端口（本机 dsh web）', en: 'Client port (local dsh web)', hint: '必填：本机 dsh web 的端口（始终按 127.0.0.1 连接），例如 3080', placeholder: '3080' },
           { path: 'sessionTtlHours', kind: 'number', min: 1, max: 8760, required: true, zh: '会话有效期（小时）', en: 'Session lifetime (hours)', hint: '必填：网关会话 Cookie 的有效期，例如 720（30 天）', placeholder: '720' },
@@ -661,6 +674,7 @@ window.__ModuleLoader__.load({
 
     const CSS = `
 .dsh-sync-remote { display: flex; flex-direction: column; gap: 18px; max-width: 760px; color: var(--dsw-alias-label-primary); }
+.dsh-sync-remote.merged { max-width: 100%; }
 .dsh-sync-remote h2 { font-size: 16px; font-weight: 600; margin: 0; }
 .dsh-sync-remote h3 { font-size: 13px; font-weight: 600; margin: 0 0 8px; color: var(--dsw-alias-label-primary); }
 .dsh-sync-remote p { margin: 0; font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-secondary); }
@@ -801,6 +815,10 @@ window.__ModuleLoader__.load({
         const [minted, setMinted] = React.useState<Minted | null>(null)
         const [autoMinted, setAutoMinted] = React.useState(false)
         const [showTunnel, setShowTunnel] = React.useState(true)
+        // The fixed values and the equivalent ssh command are reference material,
+        // not something an operator reads on every visit: collapsed by default so
+        // the merged page keeps its focus on the entry itself.
+        const [showInfo, setShowInfo] = React.useState(false)
         /**
          * The candidate values the last successful connection test proved.
          *
@@ -1626,6 +1644,9 @@ window.__ModuleLoader__.load({
         if (enrollment !== null && status !== null) {
           enrollmentCard.push(h('h3', { key: 'title' }, t('enrollTitle')))
           enrollmentCard.push(h('p', { key: 'hint' }, enrollment.enrolled ? t('enrollHintMore') : t('enrollHintEmpty')))
+          // This page also renders the shipped QR login above, which is a sign-in
+          // credential. Say what this one is before the device scan begins.
+          enrollmentCard.push(h('p', { className: 'sr-hint', key: 'scope' }, t('enrollScope')))
           enrollmentCard.push(h('div', { className: 'sr-actions', key: 'actions' }, [
             h('button', {
               className: 'sr-btn primary', type: 'button', disabled: busy,
@@ -1679,7 +1700,7 @@ window.__ModuleLoader__.load({
           }
         }
 
-        return h('div', { className: 'dsh-sync-remote' }, [
+        return h('div', { className: MERGE_INTO_REMOTE_CONNECTION ? 'dsh-sync-remote merged' : 'dsh-sync-remote' }, [
           h('div', { className: 'sr-head', key: 'head' }, [
             h('h2', null, t('title')),
             h('div', { className: 'sr-actions' }, [
@@ -1695,8 +1716,11 @@ window.__ModuleLoader__.load({
           banners.length === 0 ? null : h('div', { key: 'banners' }, banners),
           h('div', { key: 'groups' }, groups),
           h('div', { className: 'sr-card', key: 'info' }, [
-            h('h3', null, t('infoTitle')),
-            h('div', { className: 'sr-info' }, infoRows),
+            h('div', { className: 'sr-head' }, [
+              h('h3', null, t('infoTitle')),
+              h('button', { className: 'sr-btn link', type: 'button', onClick: () => { setShowInfo(!showInfo) } }, showInfo ? '−' : '+'),
+            ]),
+            showInfo ? h('div', { className: 'sr-info' }, infoRows) : null,
           ]),
           h('div', { className: 'sr-card', key: 'enroll' }, enrollmentCard),
         ])
@@ -1711,13 +1735,25 @@ window.__ModuleLoader__.load({
         ctx.effect(() => insertStyles(), 'dsh-sync-remote: styles')
         const form = ctx.configForms.get(NS)
         const Section = makeSection(t, form)
-        ctx.slots.inject('settings.section', () => ctx.slots.register({
-          name: 'settings.section',
-          id: 'sync-remote',
-          order: 25,
-          label: () => t('nav'),
-          locale: NS,
-        }, Section))
+        if (MERGE_INTO_REMOTE_CONNECTION) {
+          // The shipped Remote connection page already owns this feature's
+          // neighbourhood: access address, QR login, pairing. Rendering this
+          // page there keeps one settings entry instead of two similar ones.
+          ctx.slots.inject('settings.remoteConnection.extensions', () => ctx.slots.register({
+            name: 'settings.remoteConnection.extensions',
+            id: 'sync-remote',
+            order: 25,
+            label: () => t('nav'),
+          }, Section))
+        } else {
+          ctx.slots.inject('settings.section', () => ctx.slots.register({
+            name: 'settings.section',
+            id: 'sync-remote',
+            order: 25,
+            label: () => t('nav'),
+            locale: NS,
+          }, Section))
+        }
       },
     }
   },
