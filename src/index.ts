@@ -193,12 +193,77 @@ function loggerFor(): Logger {
  * so a reload that hands the connection service a new token re-prints the
  * current one instead of a stale string. The line is exactly as sensitive as
  * the `dsh web: …?token=…` line beside it: it is the same process credential.
- * @param connection - the Host connection service that owns the launch token.
+ * @param ctx - Host plugin context, used to read the launch token.
  * @param target - the local DSH Web server the gateway proxies to.
  * @returns the console line.
  */
-function localEntryLine(connection: ConnectionContext['connection'], target: ResolvedTarget): string {
-  return `dsh-sync-remote: ${connection.authenticatedUrl(`http://${target.host}:${String(target.port)}/`)}`
+function localEntryLine(connection: ConnectionContext['connection'] | undefined, ctx: PluginContext, target: ResolvedTarget): string | null {
+  const url = authenticatedUrl(connection, ctx, `http://${target.host}:${String(target.port)}/`)
+  return url === null ? null : `dsh-sync-remote: ${url}`
+}
+
+/**
+ * Collect the entry URLs the Host's own token plugin contributes, through the
+ * public `webserver/entry-url` event.
+ *
+ * Current Harness releases no longer expose `connection.authenticatedUrl`; the
+ * launch token travels the other way, as an entry a token-authentication plugin
+ * pushes when asked. DSH's own `remote-connection` service reads it exactly this
+ * way, so this is the supported path rather than a private one.
+ * @param ctx - Host plugin context.
+ * @param baseUrl - the application URL to tokenize.
+ * @returns the entry URLs, empty when this profile contributes none.
+ */
+function hostEntryUrls(ctx: PluginContext, baseUrl: string): string[] {
+  const webServer = ctx.get?.('webServer')
+  if (webServer === undefined || ctx.emit === undefined) return []
+  const entries: Array<{ url?: unknown }> = []
+  try {
+    ctx.emit(webServer, 'webserver/entry-url', baseUrl, entries)
+  } catch {
+    return []
+  }
+  return entries.flatMap(entry => typeof entry.url === 'string' ? [entry.url] : [])
+}
+
+/**
+ * Add this process's launch token to an application URL.
+ *
+ * The capability moved between Harness releases: `connection.authenticatedUrl`
+ * on the releases this bundle was written against, and the
+ * `webserver/entry-url` event on current ones. Both are tried, so a rename does
+ * not cost a deployment its sign-in redirect.
+ * @param connection - the injected connection service, when the callback had one.
+ * @param ctx - Host plugin context.
+ * @param baseUrl - the application URL browsers should use.
+ * @returns the same URL carrying the token, or null when this profile has none.
+ */
+function authenticatedUrl(
+  connection: ConnectionContext['connection'] | undefined,
+  ctx: PluginContext,
+  baseUrl: string,
+): string | null {
+  if (typeof connection?.authenticatedUrl === 'function') {
+    try {
+      return connection.authenticatedUrl(baseUrl)
+    } catch {
+      // An older release that refuses is no reason to skip the event fallback.
+    }
+  }
+  for (const entry of hostEntryUrls(ctx, baseUrl)) {
+    let parsed: URL
+    try {
+      parsed = new URL(entry)
+    } catch {
+      continue
+    }
+    const token = parsed.searchParams.get('token')
+    if (token === null || token === '') continue
+    const target = new URL(baseUrl)
+    target.searchParams.set('token', token)
+    return target.href
+  }
+  return null
 }
 
 /** @returns one failure's message, whatever was thrown. */
@@ -246,18 +311,25 @@ export interface PluginContext {
   inject?(names: string[], callback: (ctx: ConnectionContext) => void): unknown
   /**
    * Resolve another Host service by name. Present on the real Host context and
-   * absent in a hand-built one; only `loader` is ever read here, and only to
-   * learn when boot has finished.
+   * absent in a hand-built one. Read for `loader` (when boot has finished),
+   * `connection` (the launch token on older Harness releases), and `webServer`
+   * (the token-carrier event on current ones).
    */
   get?(name: string): unknown
+  /** Emit a Host event scoped to one service; absent in a bare context. */
+  emit?(thisArg: unknown, name: string, ...args: unknown[]): unknown
 }
 
 /** The Host services the settings routes and the sign-in redirect use. */
 export interface ConnectionContext {
   connection: {
     readonly fetch: RouteRegistry
-    /** Add DSH's own launch token to an application URL. */
-    authenticatedUrl(baseUrl: string): string
+    /**
+     * Add DSH's own launch token to an application URL. Present on the releases
+     * this bundle was written against; current releases moved the same
+     * capability to the `webserver/entry-url` event.
+     */
+    authenticatedUrl?(baseUrl: string): string
   }
 }
 
@@ -336,7 +408,7 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
    */
   let probingTunnel = false
   /** Builds DSH's tokenized entry URL once the `connection` service is mounted. */
-  let dshEntryFor: ((path: string) => string) | null = null
+  let dshEntryFor: ((path: string) => string | null) | null = null
   const enrollFile = resolved === null ? null : join(dirname(resolved.stateFile), ENROLL_FILE)
 
   /**
@@ -833,11 +905,12 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
       registerRoutes(connectionCtx.connection.fetch, source, log)
       if (resolved !== null) {
         const origin = resolved.publicOrigin
-        dshEntryFor = (path) => connectionCtx.connection.authenticatedUrl(`${origin}${path}`)
+        dshEntryFor = (path) => authenticatedUrl(connectionCtx.connection, ctx, `${origin}${path}`)
         // The single line a healthy start adds. Printed here rather than in the
-        // body above because the launch token lives on the connection service,
-        // and built at print time so it is the token this process is using now.
-        console.log(localEntryLine(connectionCtx.connection, resolved.target))
+        // body above because the launch token only exists once the Host has
+        // mounted, and built at print time so it is the token in use now.
+        const line = localEntryLine(connectionCtx.connection, ctx, resolved.target)
+        if (line !== null) console.log(line)
       }
     })
   }
