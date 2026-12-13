@@ -1,6 +1,6 @@
 {
   "name": "@allynv/dsh-sync-remote",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "description": "Reverse SSH tunnel plus a passkey-gated public entry in front of this DSH Web GUI.",
   "repository": {
     "type": "git",
@@ -13,7 +13,7 @@
   "license": "MIT",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
+    ".": "./lib/index.js",
     "./client": "./lib/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
@@ -32,12 +32,18 @@
     "tsconfig.build.json"
   ],
   "icon": "icon.svg",
+  "engines": {
+    "dsh": ">=0.2.3-alpha.4"
+  },
   "scripts": {
-    "build": "node -e \"require('node:fs').rmSync('lib',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
-    "build:watch": "tsc -p tsconfig.build.json --watch",
+    "build": "node -e \"require('node:fs').rmSync('lib',{recursive:true,force:true})\" && tsc -p tsconfig.host.json && tsc -p tsconfig.build.json",
+    "build:host": "tsc -p tsconfig.host.json",
+    "build:client": "tsc -p tsconfig.build.json",
+    "build:watch": "tsc -p tsconfig.host.json --watch",
     "check": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
     "test": "npm run build && node test/selfcheck.mts && node test/client.spec.mts",
-    "accept": "node test/acceptance.mts"
+    "accept": "node test/acceptance.mts",
+    "prepack": "npm run build"
   },
   "dependencies": {
     "@deepseek-ai/cosmokit": "^1.8.6-alpha.1",

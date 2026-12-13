@@ -10,6 +10,7 @@
     "noEmitOnError": true,
     "rootDir": "src",
     "outDir": "lib",
+    "newLine": "lf",
     "declaration": false,
     "sourceMap": false,
     "removeComments": false,

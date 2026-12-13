@@ -1,0 +1,22 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      # test builds lib/ (host half + both browser bundles) and runs both suites.
+      - run: npm run test
+      # The committed lib/ is the package entry of a GitHub install; it must be
+      # exactly what this build produces, or the package ships stale code.
+      - name: committed lib/ matches the sources
+        run: git diff --exit-code -- lib

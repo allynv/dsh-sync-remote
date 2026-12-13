@@ -19,6 +19,7 @@ import { createServer, request as httpRequest, type IncomingHttpHeaders, type Se
 import { connect as connectTcp, createServer as createTcpServer } from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { ConfigError, defaultStateFile, resolveConfig, tunnelFingerprint, tunnelHostProblem, type ResolvedConfig } from '../src/config.ts'
 import { createSession, parseCookieHeader, verifyEnrollment, verifySession, verifyValue, SESSION_COOKIE } from '../src/session-cookie.ts'
 import { StateStore, createState, loadState, loadStateOrCreate } from '../src/state.ts'
@@ -3078,6 +3079,48 @@ await check('the browser halves are built from TypeScript, not hand-written JS',
     assert.equal(/require\('\.\//u.test(artifact), false, `${name} must not require a relative path`)
   }
   assert.match(client, /__ModuleLoader__/u, 'the client half must still register through the module table')
+})
+
+await check('the package entry is a built artifact that can live in node_modules', async () => {
+  // A GitHub install copies this package into the profile's node_modules, and
+  // Node's type stripping refuses every `.ts` file under node_modules
+  // (ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING). A `src/index.ts` entry
+  // therefore makes every install fail with "1 entry did not activate", no
+  // matter which DSH version imports it. The entry must be emitted JavaScript
+  // that a fresh clone already contains, which is why lib/ is committed.
+  const manifest = JSON.parse(await readFile(join(process.cwd(), 'package.json'), 'utf8')) as {
+    exports?: Record<string, unknown>
+    files?: unknown
+    engines?: Record<string, unknown>
+  }
+  const entry = manifest.exports?.['.']
+  assert.equal(typeof entry, 'string', 'package.json must declare exports["."]')
+  assert.match(entry as string, /^\.\/lib\/[^/]+\.js$/u, 'exports["."] must be emitted JavaScript under lib/')
+  const entryFile = join(process.cwd(), entry as string)
+  await stat(entryFile)
+  const clientExport = manifest.exports?.['./client']
+  assert.equal(typeof clientExport, 'string', 'package.json must declare exports["./client"]')
+  await stat(join(process.cwd(), clientExport as string))
+  assert.ok(Array.isArray(manifest.files) && manifest.files.includes('lib'), 'the published files must ship lib/')
+  const engine = manifest.engines?.['dsh']
+  assert.equal(typeof engine, 'string', 'package.json must declare engines.dsh so a DSH release outside the range is refused explicitly')
+  assert.match(engine as string, /^(?:>=|\^|~)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/u, 'engines.dsh must be a SemVer range')
+
+  // Emitted modules must not keep the `.ts` specifiers the sources use: only
+  // rewriteRelativeImportExtensions turns them into `.js`, and a build that
+  // skipped it would still look green until the package is imported.
+  for (const name of (await readdir(join(process.cwd(), 'lib'))).filter(file => file.endsWith('.js'))) {
+    const emitted = await readFile(join(process.cwd(), 'lib', name), 'utf8')
+    const kept = /from\s+'\.{1,2}\/[^']*\.ts'/u.exec(emitted)
+    assert.equal(kept, null, `lib/${name} still imports a .ts specifier: ${kept?.[0] ?? ''}`)
+  }
+
+  // Loading the emitted entry is the whole promise of this check: the graph
+  // resolves with no TypeScript step, exactly as Node will do inside the
+  // profile's node_modules.
+  const loaded = await import(pathToFileURL(entryFile).href) as Record<string, unknown>
+  assert.equal(typeof loaded.apply, 'function', 'the built entry must still export apply()')
+  assert.ok(loaded.Config !== undefined, 'the built entry must still export the settings Config')
 })
 
 await check('every URL the page script asks for is a gateway path', async () => {

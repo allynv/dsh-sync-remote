@@ -1,6 +1,6 @@
 # 版本历史
 
-本文件是三个已发布版本的说明，内容可直接用作 GitHub Releases 的正文。标签与提交的对应关系：
+本文件是各已发布版本的说明，内容可直接用作 GitHub Releases 的正文。标签与提交的对应关系：
 
 | 标签 | 提交 | `package.json` | 一句话 |
 | :--- | :--- | :--- | :--- |
@@ -11,12 +11,38 @@
 | `v1.2.2` | `1a9408d` | 1.2.2 | 公网往返：点名"谁把这个域名接走了" |
 | `v1.2.3` | `bdb30db` | 1.2.3 | 公网登录页不再提注册入口 |
 | `v1.2.4` | `2d6ced7` | 1.2.4 | 设置页并入自带「远程连接」，二维码区分说明 |
+| `v1.2.5` | （本次提交） | 1.2.5 | 构建产物随包发布：GitHub 安装与 DSH 升级都不再需要构建 |
 
 > `v1.1.0` 汇总了自 `v1.0.0` 起的全部改动（README 重写、围栏 gate、回环页可编辑、失败分类、中文文案、listener 只在认证成功后绑定）——这些提交在版本号上一直挂着 1.0.0，实际行为属于 1.1.0。
 
 **发布方式**：GitHub Releases 的创建需要 API 令牌（`gh` CLI 或网页）。标签已经推送，网页上「Draft a new release」→ 选择对应 tag → 粘贴下面同名小节即可。
 
 ---
+
+## v1.2.5 — 构建产物随包发布：GitHub 安装不再依赖 Node 的类型擦除
+
+**症状**：从 GitHub 安装后每次启动 `dsh` 都打印
+`dsh: warning: 1 entry did not activate` 与
+`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING ... @allynv/dsh-sync-remote/src/index.ts`，插件整行不激活（设置页没有「远程访问」区块，隧道与网关都不启动）。
+
+### 根因
+
+- `package.json` 的 `exports["."]` 指向 `./src/index.ts`，而 `lib/` 不入库（`.gitignore`）。
+- 从 GitHub 安装时，包被复制进 profile 的 `node_modules`，**不是**指向源码目录的符号链接；Node 的类型擦除对 `node_modules` 下的 `.ts` 一律拒绝（这是 Node 的安全设计，与 DSH 版本无关）。
+- 以前从本地目录安装（pnpm 的 `link:` / `file:`）时，Node 解析到 `node_modules` 之外的源码，类型擦除可用，所以“改完即生效”成立；换成 GitHub 来源后这个前提消失，于是每次（重新）安装、每次启动都报同一个错。
+
+### 修改
+
+- 新增 `tsconfig.host.json`：把宿主半边（除两个浏览器脚本）编译到 `lib/`，`rewriteRelativeImportExtensions` 把 `./x.ts` 重写成 `./x.js`；`npm run build` 一次生成宿主产物 + `lib/app.js` + `lib/client.js`。
+- `exports["."]` 改为 `./lib/index.js`；`lib/` 随源码提交（`.gitignore` 不再忽略），GitHub 安装**零构建**、无需批准构建脚本。
+- 新增 `engines.dsh: ">=0.2.3-alpha.4"`：更老的 DSH 明确拒绝（`incompatible-version`），新版本仍尝试加载。
+- selfcheck 新增断言：入口必须是 `lib/*.js`、`lib/` 必须随包发布、`engines.dsh` 必须是 SemVer 范围、产物里不许留 `.ts` 说明符、产物必须能被 Node 直接加载并导出 `apply` / `Config`。
+- 新增 CI（`.github/workflows/verify.yml`）：构建后用 `git diff --exit-code lib` 防止提交的产物与源码漂移。
+
+### 升级
+
+- 已安装（尤其是 `github:` 来源）的用户需**重新安装一次**该插件，让含 `lib/` 的新版本进入 profile；之后更新 DSH 或插件都不再需要本机构建。
+- 若你从源码开发：`npm run build` 之后记得把 `lib/` 一起提交。
 
 ## v1.2.4 — 设置页并入自带「远程连接」
 

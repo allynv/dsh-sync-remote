@@ -21,33 +21,39 @@ dsh --profile web --patch <本仓库目录>\cordis.yml
 
 ### 为什么是 TypeScript，以及哪一半需要构建
 
-**宿主半边**（`gateway.ts`、`tunnel.ts`、`index.ts`…）是 `.ts`，由 Node 26 的**类型擦除**直接执行——`package.json` 的 `exports` 就指向 `./src/index.ts`，这一半没有产物，改完即生效。代价与约束：
+**安装包里的宿主半边也是构建产物**：`exports["."]` 指向 `lib/index.js`，由 `tsc -p tsconfig.host.json` 从 `src/*.ts`（除两个浏览器脚本）生成；`rewriteRelativeImportExtensions` 把源码里的 `./x.ts` 重写成 `./x.js`。这不再是“没有产物、改完即生效”——原因在安装来源：
+
+从 GitHub 安装时，pnpm 把整个包复制进 profile 的 `node_modules/<name>`，而 Node 的类型擦除**拒绝** `node_modules` 下的任何 `.ts`（`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`）。如果入口仍指向 `src/index.ts`，每次安装/启动 DSH 都会 `dsh: warning: 1 entry did not activate`，插件整行不激活。所以 `lib/` **随源码提交**，安装即用、更新 DSH 也不需要构建。
+
+源码仍按 Node 的类型擦除规则写，约束不变：
 
 | 约束 | 原因 / 对策 |
 | :--- | :--- |
-| 相对导入必须写 `.ts` 扩展名（`from './config.ts'`） | 擦除模式**不会**把 `./x.js` 回退成 `x.ts`（实测报 `ERR_MODULE_NOT_FOUND`）。`tsconfig` 用 `allowImportingTsExtensions` + `noEmit` 让 `tsc` 接受这种写法。 |
+| 相对导入必须写 `.ts` 扩展名（`from './config.ts'`） | 擦除模式**不会**把 `./x.js` 回退成 `x.ts`（实测报 `ERR_MODULE_NOT_FOUND`）；构建时由 `rewriteRelativeImportExtensions` 统一改成 `.js`。`tsconfig.json` 用 `allowImportingTsExtensions` + `noEmit` 让 `tsc` 接受这种写法。 |
 | 不能写 `enum` / `namespace` / 构造函数参数属性 | Node 的 strip-only 模式直接抛 `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`。`tsconfig` 开了 `erasableSyntaxOnly`，让 `tsc` 在编辑期就拦住这三种写法。 |
 | 类型检查要自己跑 | 擦除不检查类型：不跑 `npm run check`，TS 就只是装饰。 |
 
-**浏览器半边**（`src/client.ts` 设置页、`src/app.ts` 登录页脚本）必须**构建**：浏览器不做类型擦除，DSH 只把 `exports["./client"]` 指到的文件原样交给页面。
+**本地开发（改完即生效）**：从仓库目录运行时 Node 直接擦除 `src/*.ts`，可以用 `dsh --profile web --patch ./cordis.yml` 把插件行指到 `./src/index.ts`，不必 build；要让已安装的 profile 也看到改动，再 `npm run build` 并重装/重启。
+
+**浏览器半边**（`src/client.ts` 设置页、`src/app.ts` 登录页脚本）同样必须**构建**：浏览器不做类型擦除，DSH 只把 `exports["./client"]` 指到的文件原样交给页面。
 
 ```powershell
-npm run build          # 先清空 lib/ 再 tsc -p tsconfig.build.json（有类型错误就不写产物）
-                       # 清空是必要的：outDir 有陈旧文件时，增量发射可能留下与源码不符的产物
-npm run build:watch    # 开发时挂在旁边
+npm run build          # 清空 lib/ → tsc -p tsconfig.host.json（宿主）→ tsc -p tsconfig.build.json（两个浏览器 bundle）
+npm run build:watch    # 宿主半边增量构建（浏览器半边用 npx tsc -p tsconfig.build.json --watch）
 ```
 
-三份 `tsconfig` 各司其职：
+四份 `tsconfig` 各司其职：
 
 | 配置 | 职责 |
 | :--- | :--- |
 | `tsconfig.json` | 宿主类型检查。**故意没有 DOM lib**——免得有人在 `gateway.ts` 里顺手写 `document` |
 | `tsconfig.client.json` | 浏览器半边 **+ 客户端测试**的类型检查（`noEmit`，含 `dom` 与 `node`），所以 `strict` 覆盖测试代码本身 |
 | `tsconfig.build.json` | **只负责 emit**：`rootDir: src` → `lib/`，`types: []`，`noEmitOnError`——类型不过就不写产物，避免半坏的 bundle |
+| `tsconfig.host.json` | 宿主半边的 **emit**：`rootDir: src` → `lib/`，`rewriteRelativeImportExtensions: true`，排除两个浏览器脚本 |
 
 | 事实 | 说明 |
 | :--- | :--- |
-| 产物不入库 | `lib/` 在 `.gitignore` 里：克隆后先 `npm ci && npm run build` 再启动 dsh。缺产物时 [src/pages.ts](src/pages.ts) **加载即报错并告诉你跑哪条命令**（不是浏览器白页）。 |
+| 产物入库 | `lib/` **随源码提交**：`exports["."]` 指向 `lib/index.js`，GitHub 安装无需构建。改了 `src/` 必须 `npm run build` 并提交 `lib/`；发布/推送前跑 `npm run test`，CI 会构建并核对 `lib/` 与源码一致。缺产物时 [src/pages.ts](src/pages.ts) **加载即报错并告诉你跑哪条命令**（不是浏览器白页）。 |
 | 改了客户端源码要重新 build | 然后刷新页面；若页面仍是旧 bundle，重启 `dsh`（该 bundle 由 DSH 在插件激活时读取）。 |
 | `client.ts` 里只允许类型导入 | 值导入会让产物带上 `./xxx.ts` 这种浏览器解析不了的说明符；`test/selfcheck.mts` 有一条断言盯着产物里不许出现相对导入。 |
 | **客户端半边是「经典脚本」，不是 ES 模块** | DSH 用 `document.createElement('script')`（无 `type="module"`）加载客户端 bundle，它自己的 bundle 也是 CJS——所以 `src/client.ts` **绝不能**出现顶层 `export`/`import`（加 `export {}` 是最顺手的"变成模块"写法，但那会让产物带着 `export` 进浏览器，设置页直接白屏 `Unexpected token 'export'`）。登录页脚本 `src/app.ts` 相反：它以 `<script type="module">` 提供，因此可以有 `export {}`（顶层 `await` 需要它）。两条各有断言。 |
@@ -467,3 +473,25 @@ sudo nginx -t && sudo systemctl reload nginx
 - 指纹覆盖 `host, port, user, privateKeyFile, passphrase(加盐哈希), serverPort, clientPort, publicOrigin`——**测试证明过的值全部在内**。代价是改这些值都必须重测一次；这是刻意的：`serverPort` 与 Nginx `proxy_pass` 不一致的那种 502，现在**在保存前就会被第 6 阶段拦住**，而不是等公网打不开才发现。
 - 自动登录重定向会把 DSH 的启动令牌放进一次 303 的 `Location`（随后 DSH 立即换成自己的 Cookie）。它是控制台本来就打印的那个凭据；若你不想让它出现在浏览器历史里，可以关掉这一行为（[src/index.ts](src/index.ts) 里不传 `dshEntry`），代价是新设备注册后要手动打开一次 `dsh web` 打印的 `?token=` 链接。
 - 控制台是**启动界面**，不是日志文件：正常启动插件只补一行本机链接，其余只打需要人处理的事。
+
+---
+
+## 十、DSH 升级与发布清单
+
+### 为什么 `engines.dsh` 只设下限
+
+`package.json` 的 `engines.dsh` 是给 DSH 的版本闸门：版本不在范围内时，DSH 会明确拒绝并报 `incompatible-version`，而不是加载到一半出现难以解释的错误。当前值是 `>=0.2.3-alpha.4`（v1.2.4 实测兼容的 DSH 版本），**只设下限、不设上限**：更老的 DSH 明确拒绝，未来的 DSH 版本仍会尝试加载——插件对缺失的服务/事件做了降级（`inject` 可选、`entry-url` 读不到不抛错），所以“新版本 DSH 能继续用”比“提前拒绝”更符合用户预期。
+
+### 每次改源码（提交前）
+
+1. `npm run build`：清空 `lib/` 并重新生成宿主产物与两个浏览器 bundle。
+2. `npm run test`：`build` + selfcheck + client 检查。selfcheck 有断言盯着：入口是 `lib/*.js`、`lib/` 随包发布、`engines.dsh` 是 SemVer 范围、产物里没有 `.ts` 说明符、产物能被 Node 直接加载并导出 `apply` / `Config`。
+3. `git status`：`lib/` 的改动必须和 `src/` 一起提交；`git diff --exit-code lib` 应只反映本次构建。
+4. 按改动性质升 `package.json` 版本，并更新 CHANGELOG。
+
+### 每次 DSH 发新版本（升级后）
+
+1. 用新 DSH 启动一次，确认控制台**没有** `1 entry did not activate`；打开「设置 → 远程连接」确认「远程访问」区块在。
+2. 若插件用到的扩展点变了（`settings.remoteConnection.extensions`、`webserver/entry-url` 事件、`connection` 服务），按 DSH 的升级指南改代码；`engines.dsh` 无上限，通常不需要改。
+3. 跑 `npm run test`；若有真实 DSH 与 VPS，再跑 `npm run accept`。
+4. 发新 tag 并更新 CHANGELOG。用户只需重新安装插件来源（GitHub），**不需要重装 DSH**；反过来，只升级 DSH 时插件照常加载（入口已是 JS，与 Node 对 `node_modules` 的 TS 限制无关）。

@@ -8,6 +8,10 @@ node_modules/
 .selfcheck-*/
 *.log
 
-# Build output: `npm run build` produces these from src/app.ts and src/client.ts.
-# They are not tracked, so a fresh clone needs one build before dsh starts.
-lib/
+# Build output: `npm run build` produces the Host half (src/*.ts except the two
+# browser scripts) and the two browser bundles (src/app.ts, src/client.ts).
+# `lib/` IS tracked on purpose: the package entry (`exports["."]`) points at
+# `lib/index.js`, so a GitHub install runs built JavaScript instead of asking
+# Node to strip TypeScript inside node_modules — something Node always refuses
+# (ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING). After touching src/, run
+# `npm run build` and commit lib/ with the change.

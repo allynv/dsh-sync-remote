@@ -40,19 +40,20 @@
 
 ## 安装
 
+**从 GitHub 安装（推荐，装完即用）**：在 DSH 里让 agent 调用 `plugin_manager install_bundle`，`target` 传 `github:allynv/dsh-sync-remote`（或 `https://github.com/allynv/dsh-sync-remote`）。插件包内已带构建产物（`lib/`），**不需要**在本机 clone、装依赖或构建；以后更新 DSH 也不需要重装它。
+
+> 只有从源码开发、或想改代码时才需要下面几步：
+
 ```powershell
-# 1) 取源码
 git clone https://github.com/allynv/dsh-sync-remote.git
 cd dsh-sync-remote
 
-# 2) 装依赖
 pnpm install          # 或 npm install
 
-# 3) 构建浏览器半边（设置页与登录页）
-npm run build
+npm run build         # 改了 src/ 之后必须重新 build，并把 lib/ 一起提交
 ```
 
-**4) 装进 DSH 的 web profile**：在 DSH 里让 agent 调用 `plugin_manager install_bundle`，`target` 传本目录的绝对路径。
+再在 DSH 里用 `plugin_manager install_bundle`，`target` 传本目录的绝对路径。
 
 装好后插件是**空闲**的（还没填公网地址），本机 `http://127.0.0.1:3080` 照常可用。接着按下面两步把它打开。
 
@@ -255,7 +256,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' -H 'Host: xyb.example.com' http://127.
 
 ## 版本历史
 
-每个版本做了什么、升级要注意什么，见 **[CHANGELOG.md](CHANGELOG.md)**（当前 `1.2.0`：连接测试必须证明公网真的回到本机）。
+每个版本做了什么、升级要注意什么，见 **[CHANGELOG.md](CHANGELOG.md)**（当前 `1.2.5`：构建产物随包发布，GitHub 安装与 DSH 升级都不再需要额外构建）。
 
 ## 许可证
 
