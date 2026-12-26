@@ -1,0 +1,79 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Create the GitHub Release for every CHANGELOG version whose tag exists and
+      # whose release is still missing. Existing releases are left untouched, so
+      # pushing to main and publishing a new tag are both safe to retry.
+      - name: Create missing releases from CHANGELOG
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import tempfile
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+
+          sections = []
+          current = None
+          for line in text.splitlines():
+              match = re.match(r"^## (v\d+\.\d+\.\d+)\b\s*(.*)$", line)
+              if match:
+                  current = {"tag": match.group(1), "title": line[3:].strip(), "body": []}
+                  sections.append(current)
+                  continue
+              if current is not None:
+                  if line.startswith("## "):
+                      current = None
+                  else:
+                      current["body"].append(line)
+
+          tags = set(subprocess.run(["git", "tag", "-l"], capture_output=True, text=True, check=True).stdout.split())
+
+          failed = False
+          for section in sections:
+              tag = section["tag"]
+              if tag not in tags:
+                  print(f"skip {tag}: tag does not exist")
+                  continue
+              if subprocess.run(["gh", "release", "view", tag, "--repo", repo], capture_output=True, text=True).returncode == 0:
+                  print(f"skip {tag}: release already exists")
+                  continue
+              title = section["title"].replace("`", "")
+              body = "\n".join(section["body"]).strip() + "\n"
+              with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as handle:
+                  handle.write(body)
+                  notes = handle.name
+              result = subprocess.run(
+                  ["gh", "release", "create", tag, "--repo", repo, "--verify-tag", "--title", title, "--notes-file", notes],
+                  capture_output=True,
+                  text=True,
+              )
+              os.unlink(notes)
+              if result.returncode != 0:
+                  failed = True
+                  print(f"failed {tag}: {result.stderr.strip() or result.stdout.strip()}")
+              else:
+                  print(f"created {tag}: {title}")
+
+          raise SystemExit(1 if failed else 0)
+          PY
