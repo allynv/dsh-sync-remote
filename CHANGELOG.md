@@ -12,12 +12,70 @@
 | `v1.2.3` | `bdb30db` | 1.2.3 | 公网登录页不再提注册入口 |
 | `v1.2.4` | `2d6ced7` | 1.2.4 | 设置页并入自带「远程连接」，二维码区分说明 |
 | `v1.2.5` | （本次提交） | 1.2.5 | 构建产物随包发布：GitHub 安装与 DSH 升级都不再需要构建 |
+| `v1.2.6` | （本次提交） | 1.2.6 | 鸿蒙 ArkWeb 文件预览：补回 `dsh-resource://` 的 URL authority |
+| `v1.2.7` | （本次提交） | 1.2.7 | 修复：公网启动时也打印带 token 的本机链接 |
+| `v1.2.8` | （本次提交） | 1.2.8 | 本机链接前缀改为 `local web：` |
 
 > `v1.1.0` 汇总了自 `v1.0.0` 起的全部改动（README 重写、围栏 gate、回环页可编辑、失败分类、中文文案、listener 只在认证成功后绑定）——这些提交在版本号上一直挂着 1.0.0，实际行为属于 1.1.0。
 
 **发布方式**：GitHub Releases 的创建需要 API 令牌（`gh` CLI 或网页）。标签已经推送，网页上「Draft a new release」→ 选择对应 tag → 粘贴下面同名小节即可。
 
 ---
+
+## v1.2.8 — 本机链接前缀改为 `local web：`
+
+**变更**：启动时的本机链接行由 `dsh-sync-remote: http://…` 改为 `local web：http://…`，与公网地址的 `dsh web:` 行更易区分。
+
+### 修改
+
+- `localEntryLine()` 的输出前缀改为 `local web：`。
+- selfcheck 的断言与 CONTRIBUTING 的说明同步更新。
+- `lib/` 随源码重新构建。
+
+### 升级
+
+- 重新安装/更新 `@allynv/dsh-sync-remote` 到 `1.2.8`，重启 `dsh web`。
+
+## v1.2.7 — 公网启动时恢复本机登录链接
+
+**症状**：用 `dsh web --public-url https://… --trusted-host …` 启动时，控制台只出现公网地址的 `dsh web: https://…/?token=…` 一行，没有插件承诺的本机链接 `dsh-sync-remote: http://127.0.0.1:3080/?token=…`，导致无法直接打开本机设置页（公网页面是只读的）。
+
+### 根因
+
+- 插件在 `connection` 服务注入时立刻通过 `webserver/entry-url` 事件取启动令牌；当前 DSH（0.4.0-alpha.2）的令牌贡献监听器随 Loader 插件树一起挂载。这个时点事件返回空列表，`localEntryLine()` 得到 `null`，本机链接被静默跳过。
+- DSH 自己的 `dsh web:` 行和插件的围栏探测都要等 Loader 结算，所以它们能拿到令牌；只有本机链接问得太早。
+
+### 修改
+
+- 本机链接改到 `onceLoaded()` 之后生成并打印，与 `dsh web:` 同一时机；旧版 DSH 的 `connection.authenticatedUrl()` 路径保持不变。
+- selfcheck 新增时序回归：模拟 `connection` 先注入、令牌提供者后挂载，断言 Loader 结算前不打印、结算后打印带最新令牌的本机链接。
+- `lib/` 随源码重新构建。
+
+### 升级
+
+- 重新安装/更新 `@allynv/dsh-sync-remote` 到 `1.2.7`，重启 `dsh web`。
+
+## v1.2.6 — 鸿蒙 ArkWeb 上恢复文件预览
+
+**症状**：在鸿蒙华为浏览器里 DSH 能正常聊天、浏览文件树，但打开 `AGENTS.md` 等文件时文档预览显示「文件资源服务不可用」；电脑浏览器正常。
+
+### 根因
+
+- ArkWeb 把未注册的自定义协议 `dsh-resource://` 当作 opaque URL 解析，`new URL('dsh-resource://file/...').hostname` 为空，地址文本落进 `pathname`。
+- DSH 的客户端资源注册表（`@deepseek-ai/dsh-client-resources`）用 `URL.hostname` 作为协议键，于是 `file` 提供方永远查不到；`workspaceFiles` 的 HTTP 请求因此一次都不会发出。
+- 这是浏览器引擎解析差异，不是网络、缓存、账号或文件权限问题。
+
+### 修改
+
+- 插件通过 DSH Host 公开的 `webServer.tapIndex` 在页面 `<head>` 最前面注入一段 URL authority 兼容脚本，位于 `__DSH_BOOT__` 和所有客户端模块之前。
+- 脚本先探测 `new URL('dsh-resource://file/x').hostname`；只有结果为空时才修复 `URL.prototype.hostname` / `host` 对 `dsh-resource:` 地址的读取。标准浏览器直接返回，不改任何行为。
+- 不修改 DSH 源码；Host 没有 `tapIndex` 时插件保持原样。
+- selfcheck 新增了 ArkWeb URL 模拟、标准浏览器无副作用、脚本注入位置和 `tapIndex` 注册四类断言。
+
+### 升级
+
+- 重新安装/更新 `@allynv/dsh-sync-remote` 到 `1.2.6`，让 Host 加载新的 `lib/index.js`，随后刷新手机页面。
+- 不需要重新生成 Passkey 或修改隧道配置。
 
 ## v1.2.5 — 构建产物随包发布：GitHub 安装不再依赖 Node 的类型擦除
 

@@ -233,6 +233,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' -H 'Host: xyb.example.com' http://127.
 | 状态是 `reconnecting (dns/unreachable/handshake-timeout)` | 这组配置**已经测试通过**，所以更可能是 VPS 没起、被防火墙/安全组挡，或本机网络问题。这类**会**自动重连（退避最长 5 分钟），期间公网返回 502。 |
 | 日志报 `VPS 拒绝监听 127.0.0.1:3090` | 上一次会话没释放端口。按提示在 VPS 上 `sudo ss -ltnp \| grep 3090` 并结束那个 sshd；想让它自动处理，打开设置页的「**释放 VPS 端口**」（默认关；开启后插件会在同一个 SSH 用户下执行 `ss -ltnp`，**确认占用者是 sshd 后**才 `kill <pid>`）。根治办法见 `CONTRIBUTING.md` 的 `ClientAliveInterval` 说明。 |
 | 手机扫码后提示链接无效 | 每个二维码只能用一次、10 分钟有效。回设置页重新生成一个。 |
+| 手机（鸿蒙华为浏览器）能聊天，但打开文件显示「文件资源服务不可用」 | ArkWeb 把 `dsh-resource://` 这类未注册自定义协议解析成 opaque URL，`URL.hostname` 为空，DSH 找不到 `file` 资源提供方。本插件会在 DSH 页面入口注入一段只在探测到该问题时生效的 URL authority 兼容脚本，不需要改 DSH 源码。升级到 `1.2.6` 并让 Host 加载新版本后，刷新手机页面即可。 |
 | 换了 VPS 或重装了系统 | 设置页里「已固定主机密钥」旁边点「重新信任」。 |
 | 隧道断了会自动恢复吗 | 会。日志出现 `tunnel lost … reconnecting in … ms` 后会自动重连（指数退避，最多 1 分钟；连续没连上会放慢到 5 分钟），期间公网返回 502。**只有测试验证过的配置才会重连**；没验证过的配置根本不启动。 |
 | 想看更详细的运行状态 | 设置页顶部有网关/隧道/围栏状态；插件只把**需要你处理的事**打到控制台。 |
@@ -256,7 +257,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' -H 'Host: xyb.example.com' http://127.
 
 ## 版本历史
 
-每个版本做了什么、升级要注意什么，见 **[CHANGELOG.md](CHANGELOG.md)**（当前 `1.2.5`：构建产物随包发布，GitHub 安装与 DSH 升级都不再需要额外构建）。
+每个版本做了什么、升级要注意什么，见 **[CHANGELOG.md](CHANGELOG.md)**（当前 `1.2.6`：为鸿蒙 ArkWeb 补上文件预览所需的资源 URL 兼容脚本）。
 
 ## 许可证
 

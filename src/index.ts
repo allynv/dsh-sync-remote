@@ -48,6 +48,7 @@
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { injectArkWebCompat } from './arkweb.ts'
 import { describeConfig, plainRow, provenance, resolveConfig, tunnelFingerprint, type Provenance, type ResolvedConfig, type ResolvedTarget, type RowConfig } from './config.ts'
 import { Gateway, type PreflightResult } from './gateway.ts'
 import { probeTunnel } from './probe.ts'
@@ -199,7 +200,7 @@ function loggerFor(): Logger {
  */
 function localEntryLine(connection: ConnectionContext['connection'] | undefined, ctx: PluginContext, target: ResolvedTarget): string | null {
   const url = authenticatedUrl(connection, ctx, `http://${target.host}:${String(target.port)}/`)
-  return url === null ? null : `dsh-sync-remote: ${url}`
+  return url === null ? null : `local web：${url}`
 }
 
 /**
@@ -320,6 +321,43 @@ export interface PluginContext {
   emit?(thisArg: unknown, name: string, ...args: unknown[]): unknown
 }
 
+/** DSH WebServer slice: the raw index transform hook used for startup compatibility. */
+interface WebServerFacade {
+  tapIndex?(transform: (html: string) => string): () => void
+}
+
+/** Context for a Host injection that asks only for `webServer`. */
+interface WebServerContext {
+  webServer?: WebServerFacade
+}
+
+/**
+ * Install the ArkWeb startup compatibility script through the Host's index tap.
+ *
+ * The tap must run before DSH's own boot scripts. Registering it against the
+ * `webServer` service rather than rewriting the plugin's own proxy response
+ * also covers a phone that reaches DSH directly, and a Host without a tap stays
+ * untouched.
+ * @param ctx - Host plugin context.
+ */
+function installArkWebCompat(ctx: PluginContext): void {
+  const attach = (webServer: WebServerFacade | undefined): void => {
+    const tap = webServer?.tapIndex
+    if (typeof tap !== 'function' || webServer === undefined) return
+    ctx.effect(() => tap.call(webServer, injectArkWebCompat), 'dsh-sync-remote: ArkWeb URL compatibility')
+  }
+  const current = ctx.get?.('webServer') as WebServerFacade | undefined
+  if (current !== undefined) {
+    attach(current)
+    return
+  }
+  if (ctx.inject === undefined) return
+  // `inject` is typed for the settings/injection callback; the Host's real
+  // implementation also resolves a webServer-only request.
+  const inject = ctx.inject as unknown as (names: string[], callback: (ctx: WebServerContext) => void) => unknown
+  inject(['webServer'], (webCtx) => { attach(webCtx.webServer) })
+}
+
 /** The Host services the settings routes and the sign-in redirect use. */
 export interface ConnectionContext {
   connection: {
@@ -340,6 +378,7 @@ export interface ConnectionContext {
  * @param config - the plugin row's config as the settings page wrote it.
  */
 export async function apply(ctx: PluginContext, config?: RowConfig): Promise<void> {
+  installArkWebCompat(ctx)
   const log = loggerFor()
   const row = plainRow(config ?? {})
   /** Which layer supplied each field; filled as far as resolution gets. */
@@ -904,14 +943,20 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
     ctx.inject(['connection'], (connectionCtx) => {
       registerRoutes(connectionCtx.connection.fetch, source, log)
       if (resolved !== null) {
-        const origin = resolved.publicOrigin
-        dshEntryFor = (path) => authenticatedUrl(connectionCtx.connection, ctx, `${origin}${path}`)
-        // The single line a healthy start adds. Printed here rather than in the
-        // body above because the launch token only exists once the Host has
-        // mounted, and built at print time so it is the token in use now.
-        const line = localEntryLine(connectionCtx.connection, ctx, resolved.target)
-        if (line !== null) console.log(line)
-      }
-    })
+                const origin = resolved.publicOrigin
+                dshEntryFor = (path) => authenticatedUrl(connectionCtx.connection, ctx, `${origin}${path}`)
+                // The single line a healthy start adds. Built at print time so it
+                // names the token in use now, and printed only after the Loader tree
+                // settles: current Hosts contribute that token through the
+                // `webserver/entry-url` event, whose listener mounts with the rest of
+                // the tree. Asking while `connection` injects can win that race, get
+                // no entry, and silently lose the local URL beside `dsh web:`.
+                const target = resolved.target
+                onceLoaded(ctx, () => {
+                  const line = localEntryLine(connectionCtx.connection, ctx, target)
+                  if (line !== null) console.log(line)
+                })
+              }
+            })
   }
 }

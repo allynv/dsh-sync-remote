@@ -20,6 +20,8 @@ import { connect as connectTcp, createServer as createTcpServer } from 'node:net
 import type { AddressInfo } from 'node:net'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { runInNewContext } from 'node:vm'
+import { ARKWEB_URL_AUTHORITY_COMPAT, injectArkWebCompat } from '../src/arkweb.ts'
 import { ConfigError, defaultStateFile, resolveConfig, tunnelFingerprint, tunnelHostProblem, type ResolvedConfig } from '../src/config.ts'
 import { createSession, parseCookieHeader, verifyEnrollment, verifySession, verifyValue, SESSION_COOKIE } from '../src/session-cookie.ts'
 import { StateStore, createState, loadState, loadStateOrCreate } from '../src/state.ts'
@@ -559,6 +561,40 @@ await check('safeNextPath accepts a path and refuses redirect tricks', () => {
   assert.equal(safeNextPath('/\\evil'), undefined)
   assert.equal(safeNextPath('/signin'), undefined)
   assert.equal(safeNextPath(''), undefined)
+})
+
+await check('ArkWeb URL compatibility restores the dsh-resource authority', () => {
+  class ArkWebURL extends URL {
+    override get hostname(): string {
+      return this.protocol === 'dsh-resource:' ? '' : super.hostname
+    }
+
+    override get host(): string {
+      return this.protocol === 'dsh-resource:' ? '' : super.host
+    }
+  }
+  runInNewContext(ARKWEB_URL_AUTHORITY_COMPAT, { URL: ArkWebURL })
+  const resource = new ArkWebURL('dsh-resource://file/session/s/notes.md')
+  assert.equal(resource.hostname, 'file')
+  assert.equal(resource.host, 'file')
+  const ordinary = new ArkWebURL('https://example.test/a')
+  assert.equal(ordinary.hostname, 'example.test')
+  assert.equal(ordinary.host, 'example.test')
+})
+
+await check('ArkWeb compatibility is a no-op on a standards-conforming URL parser', () => {
+  const before = Object.getOwnPropertyDescriptor(URL.prototype, 'hostname')?.get
+  runInNewContext(ARKWEB_URL_AUTHORITY_COMPAT, { URL })
+  assert.equal(Object.getOwnPropertyDescriptor(URL.prototype, 'hostname')?.get, before)
+  assert.equal(new URL('dsh-resource://file/x').hostname, 'file')
+})
+
+await check('ArkWeb compat script is injected before the DSH boot manifest', () => {
+  const html = '<html><head><meta charset="utf-8"></head><body><script>globalThis.__DSH_BOOT__={}</script></body></html>'
+  const injected = injectArkWebCompat(html)
+  assert.ok(injected.startsWith('<html><head><script>'))
+  assert.ok(injected.indexOf('dsh-resource://file/x') < injected.indexOf('__DSH_BOOT__'))
+  assert.equal(injectArkWebCompat('<html></html>'), '<html></html>')
 })
 
 await check('session cookies round-trip and reject tampering', () => {
@@ -2342,7 +2378,7 @@ await check('apply() boots the gateway and mints one first-run enrollment link',
     // The one line a healthy start adds, and it is the *local* GUI: the public
     // address `dsh web` prints belongs to a browser somewhere else.
     assert.ok(
-      lines.includes(`info dsh-sync-remote: http://127.0.0.1:${String(upstreamPort)}/?token=test-process-token`),
+      lines.includes(`info local web：http://127.0.0.1:${String(upstreamPort)}/?token=test-process-token`),
       lines.join('\n'),
     )
     assert.deepEqual(authBases, [`http://127.0.0.1:${String(upstreamPort)}/`], 'the launch URL is asked of the Host, never assembled from a copied token')
@@ -2430,7 +2466,7 @@ await check('a registered gateway mints nothing until the settings page asks', a
     // …except the one line that tells the operator where the local GUI is.
     assert.deepEqual(
       lines,
-      [`info dsh-sync-remote: http://127.0.0.1:${String(upstreamPort)}/?token=test-process-token`],
+      [`info local web：http://127.0.0.1:${String(upstreamPort)}/?token=test-process-token`],
       'a normal start adds exactly one line',
     )
     const mintRoute = routes.find(route => route.path === ENROLL_MINT_PATH)
@@ -2556,6 +2592,28 @@ await check('apply() stays idle when no public origin is configured', async () =
   }
 })
 
+await check('apply() installs the ArkWeb index compatibility tap when the Host exposes one', async () => {
+  const transforms: ((html: string) => string)[] = []
+  let disposed = false
+  const webServer = {
+    tapIndex: (transform: (html: string) => string) => {
+      transforms.push(transform)
+      return () => { disposed = true }
+    },
+  }
+  const { context, effects, release } = harnessContext('test-process-token', undefined, { webServer })
+  try {
+    await apply(context, {})
+    assert.equal(transforms.length, 1)
+    const html = transforms[0]!('<html><head></head><body></body></html>')
+    assert.ok(html.includes('dsh-resource://file/x'))
+    for (const dispose of effects) await dispose()
+    assert.equal(disposed, true)
+  } finally {
+    release()
+  }
+})
+
 await check('apply() reports a refused configuration instead of unloading the row', async () => {
   // The settings page is how a bad value gets fixed, and a failed row vanishes
   // from the settings service along with that page. So a refusal is logged,
@@ -2605,7 +2663,7 @@ await check('apply() wires the settings routes and the sign-in redirect to a con
     // (This home has no passkey yet, so the one-time enrollment notice above is
     // on the console too — that notice is meant to be there.)
     assert.ok(
-      lines.includes(`info dsh-sync-remote: http://127.0.0.1:${String(upstreamPort)}/?token=test-process-token`),
+      lines.includes(`info local web：http://127.0.0.1:${String(upstreamPort)}/?token=test-process-token`),
       lines.join('\n'),
     )
     assert.deepEqual(authBases, [`http://127.0.0.1:${String(upstreamPort)}/`])
@@ -2718,7 +2776,7 @@ await check('the startup line follows the live launch token instead of a baked-i
       connect()
       assert.deepEqual(
         lines,
-        [`info dsh-sync-remote: http://127.0.0.1:${String(upstreamPort)}/?token=${token}`],
+        [`info local web：http://127.0.0.1:${String(upstreamPort)}/?token=${token}`],
         lines.join('\n'),
       )
       assert.deepEqual(authBases, [`http://127.0.0.1:${String(upstreamPort)}/`])
@@ -2726,6 +2784,70 @@ await check('the startup line follows the live launch token instead of a baked-i
       for (const dispose of effects) await dispose()
       release()
     }
+  }
+})
+
+await check('the local entry line waits for the token provider to mount', async () => {
+  // Current Hosts expose the launch token through `webserver/entry-url`, and that
+  // listener mounts with the Loader tree. The `connection` injection can run
+  // first: asking for entries there returns none, and the local URL disappears
+  // from the startup console even though `dsh web:` still prints after boot.
+  const freePort = await serverPortForTest()
+  const home = join(workdir, 'home-entry-line-after-boot')
+  const stateFile = join(home, '.dsh', 'dsh-sync-remote', 'state.json')
+  await withEnv({ USERPROFILE: home, HOME: home }, async () => {
+    const seeded = new StateStore(stateFile)
+    await seeded.load()
+    seeded.state.passkeys.push({
+      id: 'seeded-credential', publicKey: 'AAAA', counter: 1, transports: ['internal'], label: 'first device', createdAt: 1,
+      lastUsedAt: null, deviceType: null, backedUp: null,
+    })
+    await seeded.persist()
+  })
+
+  const lines: string[] = []
+  const effects: (() => void | Promise<void>)[] = []
+  const pending: ((ctx: ConnectionContext) => void)[] = []
+  let releaseBoot = (): void => {}
+  const boot = new Promise<void>((resolve) => { releaseBoot = resolve })
+  let tokenProviderMounted = false
+  const webServer = {}
+  const context: PluginContext = {
+    effect: (body) => { effects.push(body()) },
+    inject: (_names, callback) => { pending.push(callback); return undefined },
+    get: (name: string) => name === 'loader'
+      ? { await: () => boot }
+      : name === 'webServer' ? webServer : undefined,
+    emit: (_thisArg, name, ...args) => {
+      if (name !== 'webserver/entry-url' || !tokenProviderMounted) return
+      const baseUrl = args[0] as string
+      const entries = args[1] as Array<{ url: string }>
+      entries.push({ url: `${baseUrl}?token=late-token` })
+    },
+  }
+  const release = captureConsole(lines)
+  try {
+    await withEnv({ USERPROFILE: home, HOME: home }, async () => {
+      await apply(context, {
+        publicOrigin: 'https://dsh.example.test',
+        serverPort: freePort,
+        clientPort: upstreamPort,
+        sessionTtlHours: 24,
+        tunnel: { enabled: false },
+      })
+    })
+    for (const callback of pending.splice(0)) {
+      callback({ connection: { fetch: { register: () => undefined } } })
+    }
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(lines.length, 0, `the line must not be built while the token provider is still mounting:\n${lines.join('\n')}`)
+    tokenProviderMounted = true
+    releaseBoot()
+    const expected = `info local web：http://127.0.0.1:${String(upstreamPort)}/?token=late-token`
+    assert.ok(await until(() => lines.includes(expected)), lines.join('\n'))
+  } finally {
+    for (const dispose of effects) await dispose()
+    release()
   }
 })
 
