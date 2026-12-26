@@ -29,9 +29,14 @@
  * @module @allynv/dsh-sync-remote/remote-release
  */
 
-/** The port's own spelling in a command: a decimal integer, never user text. */
-function portText(port: number): string {
-  return String(port)
+/**
+ * Whether text names the exact loopback authority: not another port, and not a
+ * wildcard bind such as `0.0.0.0`.
+ * @param text - one `ss` line, or a whole `ss` output.
+ * @param port - the port that was probed.
+ */
+function holdsAuthority(text: string, port: number): boolean {
+  return new RegExp(`(?:^|\\s)127\\.0\\.0\\.1:${String(port)}(?:\\s|$)`, 'u').test(text)
 }
 
 /**
@@ -40,7 +45,7 @@ function portText(port: number): string {
  * @returns the exact command to run.
  */
 export function ssProbeCommand(port: number): string {
-  return `ss -ltnpH 'sport = :${portText(port)}'`
+  return `ss -ltnpH 'sport = :${String(port)}'`
 }
 
 /**
@@ -52,7 +57,7 @@ export function ssProbeCommand(port: number): string {
  * @returns the exact command to run.
  */
 export function fuserProbeCommand(port: number): string {
-  return `fuser -n tcp ${portText(port)} 2>/dev/null`
+  return `fuser -n tcp ${String(port)} 2>/dev/null`
 }
 
 /**
@@ -82,7 +87,7 @@ export function parseSshdHolders(output: string, port: number): number[] {
   for (const line of output.split('\n')) {
     // The authority must be exactly ours: a listener on 0.0.0.0 or on another port
     // is a different thing entirely, and Nginx binds neither of those.
-    if (!new RegExp(`(?:^|\\s)127\\.0\\.0\\.1:${portText(port)}(?:\\s|$)`, 'u').test(line)) continue
+    if (!holdsAuthority(line, port)) continue
     for (const match of line.matchAll(/\(\s*"?([A-Za-z0-9._-]+)"?\s*,\s*(?:[^,)]*,\s*)?pid=(\d+)/gu)) {
       if (match[1] !== 'sshd') continue
       const pid = Number(match[2])
@@ -144,7 +149,7 @@ export function planRelease(ssOutput: string | null, port: number): ReleasePlan 
   if (ssOutput === null) return { kind: 'unavailable' }
   const pids = parseSshdHolders(ssOutput, port)
   if (pids.length > 0) return { kind: 'kill', pids }
-  if (new RegExp(`(?:^|\\s)127\\.0\\.0\\.1:${portText(port)}(?:\\s|$)`, 'u').test(ssOutput)) {
+  if (holdsAuthority(ssOutput, port)) {
     // The port is held, but no sshd pid is visible: either the holder is another
     // process with no `users:(…)` column, or this user may not see it.
     return { kind: 'cannot-see' }

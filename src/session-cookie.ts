@@ -184,20 +184,21 @@ export function verifyValue(value: unknown, secret: string): SignedPayload | und
  * Mint a session payload for one passkey.
  * @param secret - signing secret as base64url text.
  * @param options - credential identity, capability, and lifetime.
- * @returns the signed cookie value and its expiry.
+ * @returns the signed cookie value, its expiry, and the nonce inside it.
  */
-export function createSession(secret: string, options: SessionOptions): { value: string; issuedAt: number; expiresAt: number } {
+export function createSession(secret: string, options: SessionOptions): { value: string; issuedAt: number; expiresAt: number; nonce: string } {
   const issuedAt = options.now ?? Date.now()
   const expiresAt = issuedAt + options.ttlMs
+  const nonce = randomText(12)
   const value = signValue({
     version: PAYLOAD_VERSION,
     issuedAt,
     expiresAt,
     credentialId: options.credentialId,
     audience: options.audience,
-    nonce: randomText(12),
+    nonce,
   }, secret)
-  return { value, issuedAt, expiresAt }
+  return { value, issuedAt, expiresAt, nonce }
 }
 
 /**

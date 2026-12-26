@@ -49,15 +49,15 @@ import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { injectArkWebCompat } from './arkweb.ts'
-import { describeConfig, plainRow, provenance, resolveConfig, tunnelFingerprint, type Provenance, type ResolvedConfig, type ResolvedTarget, type RowConfig } from './config.ts'
+import { plainRow, resolveConfig, tunnelFingerprint, type Provenance, type ResolvedConfig, type ResolvedTarget, type RowConfig } from './config.ts'
 import { Gateway, type PreflightResult } from './gateway.ts'
 import { probeTunnel } from './probe.ts'
 import { registerRoutes, type RouteRegistry, type RouteSource, type TunnelTestPatch } from './routes.ts'
 import { StateStore } from './state.ts'
-import { buildStatus, sshEquivalent } from './status.ts'
+import { buildStatus } from './status.ts'
 import { TunnelManager } from './tunnel.ts'
 import { PasskeyService } from './webauthn.ts'
-import type { Logger, StateDocument } from './types.ts'
+import type { FenceAnswer, LaunchFacts, Logger, StateDocument } from './types.ts'
 
 /** Stable Cordis plugin name. */
 export const name = 'dsh-sync-remote'
@@ -80,17 +80,6 @@ const ENROLL_FILE = 'enroll-url.txt'
  */
 const FENCE_CONFIRM_ATTEMPTS = 3
 const FENCE_CONFIRM_DELAY_MS = 500
-
-/**
- * What DSH itself was launched with: the `trustedHosts` and `publicUrl` from
- * `dsh web --trusted-host … --public-url …`.
- */
-export interface LaunchFacts {
-  /** Authorities `--trusted-host` declared, in argument order. */
-  trustedHosts: string[]
-  /** The advertised public root from `--public-url`, or null when it was not given. */
-  publicUrl: string | null
-}
 
 /**
  * Read what the GUI was launched with, when the Host can say.
@@ -396,7 +385,7 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
   // should get one explanatory line, not a failed row in the profile. It is a
   // `warn` rather than an `info` for the same reason — the console carries what
   // a human has to act on, and this row is waiting on exactly that.
-  const configured = provenance(row).publicOrigin !== 'unset'
+  const configured = sources.publicOrigin === 'patch'
   // What the GUI was launched with, when it can say: context for the refusal
   // messages below, never an input to the decision (that is the probe's job).
   const launch = readLaunchFacts(ctx)
@@ -405,7 +394,6 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
   } else if (statusError !== null) {
     log.error(`dsh-sync-remote: refusing to serve until the configuration is fixed: ${statusError}`)
   } else if (resolved !== null) {
-    log.info(`dsh-sync-remote: ${JSON.stringify(describeConfig(resolved))}`)
     // `--public-url` is advertising, not trust: it names the address DSH prints
     // and opens. When it differs from the origin this plugin publishes, the two
     // halves of one deployment disagree about the address browsers should use.
@@ -428,7 +416,9 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
    */
   let gatewayListening = false
   let tunnel: TunnelManager | null = null
-  let fence: { authority: string; status: number } | null = null
+  let fence: FenceAnswer | null = null
+  /** Fingerprint of the resolved configuration this row dials, once computed. */
+  let runningFingerprint: string | null = null
   /**
    * The one way this bundle opens the tunnel, once the gateway exists.
    *
@@ -449,6 +439,13 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
   /** Builds DSH's tokenized entry URL once the `connection` service is mounted. */
   let dshEntryFor: ((path: string) => string | null) | null = null
   const enrollFile = resolved === null ? null : join(dirname(resolved.stateFile), ENROLL_FILE)
+
+  /** Record a failed `gateway.listen()` the way both start paths report it. */
+  const recordGatewayFailure = (error: unknown): string => {
+    statusError = reason(error)
+    log.error(`dsh-sync-remote: the gateway did not start: ${statusError}`)
+    return statusError
+  }
 
   /**
    * Keep `enroll-url.txt` in step with the pending link, and announce it. The
@@ -476,7 +473,6 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
   if (resolved !== null && statusError === null) {
     store = new StateStore(resolved.stateFile)
     state = await store.load()
-    log.info(`dsh-sync-remote: state file ${resolved.stateFile} holds ${String(state.passkeys.length)} passkey(s)`)
 
     passkeys = new PasskeyService({
       rpID: resolved.rpID,
@@ -519,8 +515,7 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
         await gateway.listen()
         gatewayListening = true
       } catch (error) {
-        statusError = reason(error)
-        log.error(`dsh-sync-remote: the gateway did not start: ${statusError}`)
+        recordGatewayFailure(error)
         await gateway.close()
         gateway = null
       }
@@ -530,10 +525,10 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
   if (resolved !== null && gateway !== null && statusError === null) {
     // What a connection test has to have proven before this row may dial: the
     // address, the port, the user, the key file, and its passphrase, together.
-    const fingerprint = tunnelFingerprint(resolved, (store as StateStore).state.secret)
+    runningFingerprint = tunnelFingerprint(resolved, (store as StateStore).state.secret)
     tunnel = new TunnelManager({
       config: resolved,
-      fingerprint,
+      fingerprint: runningFingerprint,
       local: { host: resolved.loopbackHost, port: resolved.serverPort },
       store: store as StateStore,
       log,
@@ -562,9 +557,7 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
       try {
         await (gateway as Gateway).listen()
       } catch (error) {
-        statusError = reason(error)
-        log.error(`dsh-sync-remote: the gateway did not start: ${statusError}`)
-        return { ok: false, message: statusError }
+        return { ok: false, message: recordGatewayFailure(error) }
       }
       gatewayListening = true
       return { ok: true }
@@ -580,8 +573,6 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
      */
     const announceEnrollment = async (): Promise<void> => {
       if (passkeys !== null && passkeys.enrolled) {
-        log.info(`dsh-sync-remote: ${String(state?.passkeys.length ?? 0)} passkey(s) registered; sign in at ${settings.publicOrigin}/signin`)
-        log.info('dsh-sync-remote: to add another device, mint a one-time link in Settings → Remote access')
         return
       }
       // The bootstrap case: nobody can get in yet, so hand the operator a link
@@ -610,7 +601,6 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
       } else if (answer.status === 0) {
         log.warn(`dsh-sync-remote: the local DSH Web server at http://${settings.target.host}:${String(settings.target.port)} did not answer (${answer.error ?? 'no response'}); start it with dsh web`)
       } else if (answer.status === 401) {
-        log.info(`dsh-sync-remote: the local GUI accepts Host ${JSON.stringify(answer.authority)}; the missing piece is only its own launch-token sign-in`)
       } else {
         log.warn(`dsh-sync-remote: the local GUI answered HTTP ${String(answer.status)} for Host ${JSON.stringify(answer.authority)}; expected 401 from an unauthenticated /api request`)
       }
@@ -720,16 +710,6 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
       })
     }
 
-    if (!resolved.tunnel.enabled) {
-      // A deliberate setting, not a fault: the settings page shows the tunnel's
-      // state, and an operator who turned it off does not need to be told on
-      // every start.
-      log.info(`dsh-sync-remote: the reverse tunnel is off; the gateway is reachable on http://${resolved.bindHost}:${String(resolved.serverPort)} only`)
-    } else {
-      // Detail, like the ports: the settings page shows the same command line,
-      // and that is where an operator debugging a refused tunnel reads it.
-      log.info(`dsh-sync-remote: the tunnel is equivalent to: ${sshEquivalent(resolved) ?? '(not configured)'}`)
-    }
   }
 
   // The settings page's own data. Registered whenever the Host has a connection
@@ -746,32 +726,29 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
      * @returns the candidate row config.
      */
     const candidateRow = (patch: TunnelTestPatch): RowConfig => {
-      const base = plainRow(config ?? {})
-      const current = typeof base.tunnel === 'object' && base.tunnel !== null ? base.tunnel as RowConfig : {}
+      const current = typeof row.tunnel === 'object' && row.tunnel !== null ? row.tunnel as RowConfig : {}
       const tunnelRow: RowConfig = { ...current }
-      if (patch.enabled !== undefined) tunnelRow.enabled = patch.enabled
-      if (patch.host !== undefined) tunnelRow.host = patch.host
-      if (patch.port !== undefined) tunnelRow.port = patch.port
-      if (patch.user !== undefined) tunnelRow.user = patch.user
-      if (patch.privateKeyFile !== undefined) tunnelRow.privateKeyFile = patch.privateKeyFile
+      for (const key of ['enabled', 'host', 'port', 'user', 'privateKeyFile'] as const) {
+        if (patch[key] !== undefined) tunnelRow[key] = patch[key]
+      }
       if (patch.passphrase === null) delete tunnelRow.passphrase
       else if (patch.passphrase !== undefined) tunnelRow.passphrase = patch.passphrase
       // The three values the test proves outside the tunnel half: the port Nginx
       // reaches the tunnel on, the local port the gateway proxies to, and the origin
       // the round trip goes to. They travel in the patch because the *draft* values
       // are what has to be proven, not the saved ones.
-      const row: RowConfig = { ...base, tunnel: tunnelRow }
-      if (patch.serverPort !== undefined) row.serverPort = patch.serverPort
-      if (patch.clientPort !== undefined) row.clientPort = patch.clientPort
-      if (patch.publicOrigin !== undefined) row.publicOrigin = patch.publicOrigin
-      // Not proven by the test, but required to resolve the candidate at all.
-      if (patch.sessionTtlHours !== undefined) row.sessionTtlHours = patch.sessionTtlHours
-      return row
+      const next: RowConfig = { ...row, tunnel: tunnelRow }
+      for (const key of ['serverPort', 'clientPort', 'publicOrigin', 'sessionTtlHours'] as const) {
+        if (patch[key] !== undefined) next[key] = patch[key]
+      }
+      return next
     }
 
     const source: RouteSource = {
       status: () => {
         const now = gateway
+        const listed = passkeys === null ? [] : passkeys.list()
+        const enrollmentExpiresAt = now === null ? null : now.enrollmentExpiresAt()
         return buildStatus({
           configured,
           resolved,
@@ -779,11 +756,11 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
           // Only a configuration that was *attempted* can be refused; a row with
           // no origin yet is a state the page guides the operator out of.
           configError: configured ? statusError : null,
-          enrolled: (state?.passkeys.length ?? 0) > 0,
-          enrollmentPending: now !== null && now.hasPendingEnrollment(),
-          enrollmentExpiresAt: now === null ? null : now.enrollmentExpiresAt(),
+          enrolled: listed.length > 0,
+          enrollmentPending: enrollmentExpiresAt !== null,
+          enrollmentExpiresAt,
           hostKey: state?.sshHostKey ?? null,
-          passkeys: passkeys === null ? [] : passkeys.list(),
+          passkeys: listed,
           // The listener's own fact, not the object's existence: a gateway waiting
           // for the fence is not a running gateway.
           gatewayListening,
@@ -910,16 +887,13 @@ export async function apply(ctx: PluginContext, config?: RowConfig): Promise<voi
           }
           const tested = tunnelFingerprint(candidate, liveState.secret)
           await liveStore.rememberTunnelTest(tested, result.hostKey)
-          log.info(`dsh-sync-remote: connection test passed (${result.publicCheck === 'live' ? 'through the live tunnel' : 'with a transient forward'}); the configuration's fingerprint is recorded`)
           // Testing the values that are already running is how an unverified
           // deployment comes back without a save and a row reload.
-          let restarted = false
-          if (resolved !== null && tunnel !== null && startTunnel !== null && tested === tunnelFingerprint(resolved, liveState.secret)) {
+          if (resolved !== null && tunnel !== null && startTunnel !== null && tested === runningFingerprint) {
             await tunnel.stop()
             await startTunnel()
-            restarted = true
           }
-          return { ok: true, hostKey: result.hostKey, verifiedAt: Date.now(), restarted }
+          return { ok: true, hostKey: result.hostKey }
         } finally {
           probingTunnel = false
         }

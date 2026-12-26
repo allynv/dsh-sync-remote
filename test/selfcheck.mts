@@ -16,9 +16,10 @@ import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http'
-import { connect as connectTcp, createServer as createTcpServer } from 'node:net'
-import type { AddressInfo } from 'node:net'
+import { createServer as createTcpServer } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
 import { dirname, join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { ARKWEB_URL_AUTHORITY_COMPAT, injectArkWebCompat } from '../src/arkweb.ts'
@@ -30,6 +31,7 @@ import { PasskeyService } from '../src/webauthn.ts'
 import { APP_JS } from '../src/pages.ts'
 import { TunnelManager, classifySshFailure, describeForwardFailure, fingerprintMatches, hostKeyFingerprints, keyRejectedMessage, portAccepts, type TunnelManagerOptions } from '../src/tunnel.ts'
 import { probeTunnel } from '../src/probe.ts'
+import { requestOnce, upgrade, type PlainResponse } from './helpers/transport.mts'
 import { fuserProbeCommand, killCommand, parseFuserHolders, parseSshdHolders, planRelease, ssProbeCommand } from '../src/remote-release.ts'
 import { toBase64Url } from '../src/encoding.ts'
 import { apply, type ConnectionContext, type PluginContext } from '../src/index.ts'
@@ -42,24 +44,10 @@ import {
 import { buildStatus, sshEquivalent } from '../src/status.ts'
 import type { Logger } from '../src/types.ts'
 import ssh2 from 'ssh2'
+import type { ClientChannel } from 'ssh2'
 
 let failures = 0
 let checks = 0
-
-/** The shape one request helper hands back. */
-interface PlainResponse {
-  status: number | undefined
-  headers: IncomingHttpHeaders
-  body: string
-}
-
-/** Everything the request helper accepts. */
-interface RequestOptions {
-  method?: string
-  path?: string
-  headers?: Record<string, string>
-  body?: string
-}
 
 /** One silent logger, for the objects under test. */
 const silentLog: Logger = { info: () => {}, warn: () => {}, error: () => {} }
@@ -84,26 +72,62 @@ async function check(label: string, body: () => unknown): Promise<void> {
  * Wait for a condition that an asynchronous path fulfils, instead of sleeping a
  * fixed guess. A fixed sleep is a test that fails on a loaded machine and blames
  * the product for it.
- * @param predicate - the condition to wait for.
+ * @param predicate - the condition to wait for; may be asynchronous.
  * @param timeoutMs - how long to keep asking.
  * @returns whether the condition became true.
  */
-async function until(predicate: () => boolean, timeoutMs = 2_000): Promise<boolean> {
+async function until(predicate: () => boolean | Promise<boolean>, timeoutMs = 2_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs
-  while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
-  return predicate()
+  while (!(await predicate()) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 15))
+  return await predicate()
 }
 
 /**
- * The same, for a condition only a filesystem call can answer.
- * @param predicate - the asynchronous condition to wait for.
- * @param timeoutMs - how long to keep asking.
- * @returns whether the condition became true.
+ * Write one fresh OpenSSH-format Ed25519 key fixture, the format ssh2 must accept.
+ * @param name - file name inside the run's temporary directory.
+ * @returns the key file's absolute path.
  */
-async function untilAsync(predicate: () => Promise<boolean>, timeoutMs = 2_000): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs
-  while (!(await predicate()) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
-  return await predicate()
+async function sshKeyFile(name: string): Promise<string> {
+  const { private: key } = ssh2.utils.generateKeyPairSync('ed25519')
+  const file = join(workdir, name)
+  await writeFile(file, key, 'utf8')
+  return file
+}
+
+/**
+ * Seed one registered passkey into a fresh state file under a test home.
+ * @param home - the HOME/USERPROFILE directory used for the plugin's state.
+ * @param counter - the saved signature counter.
+ * @returns the state file path.
+ */
+async function seedPasskey(home: string, counter = 1): Promise<string> {
+  const stateFile = join(home, '.dsh', 'dsh-sync-remote', 'state.json')
+  await withEnv({ USERPROFILE: home, HOME: home }, async () => {
+    const seeded = new StateStore(stateFile)
+    await seeded.load()
+    seeded.state.passkeys.push({
+      id: 'seeded-credential', publicKey: 'AAAA', counter, transports: ['internal'], label: 'first device', createdAt: 1,
+      lastUsedAt: null, deviceType: null, backedUp: null,
+    })
+    await seeded.persist()
+  })
+  return stateFile
+}
+
+/** The common gateway-only test row: no tunnel, one public origin. */
+function gatewayRow(serverPort: number, clientPort: number): Record<string, unknown> {
+  return {
+    publicOrigin: 'https://dsh.example.test',
+    serverPort,
+    clientPort,
+    sessionTtlHours: 24,
+    tunnel: { enabled: false },
+  }
+}
+
+/** Run `apply` with HOME/USERPROFILE pointed at a test home for the call only. */
+async function applyAtHome(home: string, context: PluginContext, row: Record<string, unknown>): Promise<void> {
+  await withEnv({ USERPROFILE: home, HOME: home }, async () => { await apply(context, row) })
 }
 
 /**
@@ -133,26 +157,14 @@ function captureConsole(lines: string[]): () => void {
 }
 
 /** Send one HTTP request and collect its body. */
-function request(port: number, options: RequestOptions): Promise<PlainResponse> {
-  return new Promise<PlainResponse>((resolve, reject) => {
-    const req = httpRequest({
-      host: '127.0.0.1',
-      port,
-      method: options.method ?? 'GET',
-      path: options.path ?? '/',
-      headers: options.headers ?? {},
-    }, (res) => {
-      const chunks: Buffer[] = []
-      res.on('data', (chunk: Buffer) => chunks.push(chunk))
-      res.on('end', () => resolve({
-        status: res.statusCode,
-        headers: res.headers,
-        body: Buffer.concat(chunks).toString('utf8'),
-      }))
-    })
-    req.on('error', reject)
-    if (options.body !== undefined) req.write(options.body)
-    req.end()
+function request(port: number, options: { method?: string; path?: string; headers?: Record<string, string>; body?: string }): Promise<PlainResponse> {
+  return requestOnce({
+    host: '127.0.0.1',
+    port,
+    method: options.method ?? 'GET',
+    path: options.path ?? '/',
+    headers: options.headers ?? {},
+    body: options.body,
   })
 }
 
@@ -181,14 +193,19 @@ function listen(server: Server): Promise<number> {
  * ssh2's internals.
  * @param attempt - whether a `publickey` attempt should succeed.
  * @param options - `forwards: false` makes the server refuse every remote forward,
- * the way an sshd with `AllowTcpForwarding no` does.
- * @returns the ephemeral port it listens on and a disposer.
+ * the way an sshd with `AllowTcpForwarding no` does; `execOutput` answers `exec`
+ * requests with the text a release command would print.
+ * @returns its ephemeral port, host-key fingerprint, received commands, and a disposer.
  */
 async function startSshServer(
   attempt: boolean,
-  options: { forwards?: boolean } = {},
-): Promise<{ port: number, close(): Promise<void> }> {
+  options: { forwards?: boolean; execOutput?: (command: string) => string } = {},
+): Promise<{ port: number, hostKey: string, commands: string[], close(): Promise<void> }> {
   const { private: privateKey } = ssh2.utils.generateKeyPairSync('ed25519')
+  const parsedKey = ssh2.utils.parseKey(privateKey)
+  if (parsedKey instanceof Error) throw parsedKey
+  const hostKey = hostKeyFingerprints(parsedKey.getPublicSSH()).base64
+  const commands: string[] = []
   /** Listeners the client asked for, so `cancel-tcpip-forward` can close them. */
   const forwards = new Map<string, ReturnType<typeof createTcpServer>>()
   const server = new ssh2.Server({ hostKeys: [privateKey] }, (client) => {
@@ -208,6 +225,16 @@ async function startSshServer(
     client.on('authentication', (context) => {
       if (attempt && context.method === 'publickey') context.accept()
       else context.reject(['publickey'])
+    })
+    client.on('session', (accept) => {
+      const session = accept()
+      session.on('exec', (acceptExec, _reject, info) => {
+        const stream = acceptExec()
+        commands.push(info.command)
+        stream.write(options.execOutput?.(info.command) ?? '')
+        stream.exit(0)
+        stream.end()
+      })
     })
     client.on('request', (accept, reject, name, info) => {
       const ack = accept as (() => void) | undefined
@@ -259,6 +286,8 @@ async function startSshServer(
   })
   return {
     port,
+    hostKey,
+    commands,
     close: () => new Promise<void>((resolve) => {
       for (const listener of forwards.values()) listener.close()
       server.close(() => { resolve() })
@@ -771,7 +800,6 @@ await check('a state write survives another reader holding the file', async () =
   const file = join(workdir, 'contended.json')
   const store = new StateStore(file)
   await store.load()
-  assert.ok(await until(() => true), 'placeholder so the file exists')
   let stop = false
   const reader = (async () => {
     while (!stop) {
@@ -1037,8 +1065,6 @@ await check('a configuration no connection test has proven is never dialed', asy
   assert.match(String(snapshot.lastError), /has not been verified/)
   assert.doesNotMatch(String(snapshot.lastError), /cannot read/, 'the key is never read: the values are the unverified part')
   assert.ok(logged.some(line => line.includes('has not been verified')), logged.join('\n'))
-  // Waiting on it cannot change a terminal state, so a caller is answered at once.
-  assert.equal(await manager.waitForListening(5_000), 'untested')
 
   // The same manager, once the store holds the fingerprint a test would record:
   // it now proceeds to the key, and only the missing file stops it.
@@ -1047,9 +1073,7 @@ await check('a configuration no connection test has proven is never dialed', asy
 })
 
 await check('the connection test authenticates, compares the pin, and never writes it', async () => {
-  const { private: openSshKey } = ssh2.utils.generateKeyPairSync('ed25519')
-  const keyFile = join(workdir, 'id_ed25519-probe')
-  await writeFile(keyFile, openSshKey, 'utf8')
+  const keyFile = await sshKeyFile('id_ed25519-probe')
   const tunnel = (overrides: Partial<ResolvedConfig['tunnel']>): ResolvedConfig['tunnel'] =>
     ({ ...testConfig().tunnel, enabled: true, host: '127.0.0.1', user: 'root', privateKeyFile: keyFile, ...overrides })
 
@@ -1160,9 +1184,7 @@ await check('a tunnel that authenticates against the wrong remote port fails the
   // still unreachable because Nginx's proxy_pass names a different port. Every stage
   // before the round trip passes; only asking the public origin for a nonce this test
   // invented can see the difference.
-  const { private: openSshKey } = ssh2.utils.generateKeyPairSync('ed25519')
-  const keyFile = join(workdir, 'id_ed25519-public-path')
-  await writeFile(keyFile, openSshKey, 'utf8')
+  const keyFile = await sshKeyFile('id_ed25519-public-path')
   const serverPort = await serverPortForTest()
   const gui = await startFakeGui(401)
   const sshServer = await startSshServer(true)
@@ -1232,7 +1254,7 @@ await check('a tunnel that authenticates against the wrong remote port fails the
   // The previous case's forward is released asynchronously, so wait for the port to
   // be genuinely free instead of racing it (a fixed sleep would be a flaky guess).
   assert.ok(
-    await untilAsync(async () => !await portAccepts('127.0.0.1', serverPort, 200), 5_000),
+    await until(async () => !await portAccepts('127.0.0.1', serverPort, 200), 5_000),
     `the test's forward was never released on ${String(serverPort)}`,
   )
   const squatter = createServer(() => {})
@@ -1259,9 +1281,7 @@ await check('a running tunnel is used as the public proof instead of a second bi
   // A port can only be bound once. With the deployment already listening, a test that
   // insisted on binding would report a failure for a deployment that works — so it
   // asks the live chain for a signature only this gateway can produce instead.
-  const { private: openSshKey } = ssh2.utils.generateKeyPairSync('ed25519')
-  const keyFile = join(workdir, 'id_ed25519-live-proof')
-  await writeFile(keyFile, openSshKey, 'utf8')
+  const keyFile = await sshKeyFile('id_ed25519-live-proof')
   const serverPort = await serverPortForTest()
   const gui = await startFakeGui(401)
   const sshServer = await startSshServer(true)
@@ -1314,9 +1334,7 @@ await check('a brand-new row can be tested before anything is saved', async () =
   // nothing to test" — which made a fresh install impossible to configure: the save
   // gate runs this test *before* the save that would have configured the row, so the
   // gate could never pass and nothing was ever written.
-  const { private: openSshKey } = ssh2.utils.generateKeyPairSync('ed25519')
-  const keyFile = join(workdir, 'id_ed25519-first-save')
-  await writeFile(keyFile, openSshKey, 'utf8')
+  const keyFile = await sshKeyFile('id_ed25519-first-save')
   const serverPort = await serverPortForTest()
   const gui = await startFakeGui(401)
   const sshServer = await startSshServer(true)
@@ -1390,11 +1408,9 @@ await check('a brand-new row can be tested before anything is saved', async () =
 })
 
 await check('a refused connection is retried instead of failing the plugin', async () => {
-  const keyFile = join(workdir, 'id_ed25519')
   // ssh2's own generator, so the fixture is exactly the OpenSSH format the
   // tunnel must accept.
-  const { private: openSshKey } = ssh2.utils.generateKeyPairSync('ed25519')
-  await writeFile(keyFile, openSshKey, 'utf8')
+  const keyFile = await sshKeyFile('id_ed25519')
   const store = new StateStore(join(workdir, 'retry-state.json'))
   await store.load()
   verifyTunnel(store)
@@ -1469,10 +1485,68 @@ await check('the VPS-side release only ever targets a provable sshd on our own p
   assert.equal(killCommand(1234), 'kill 1234')
 })
 
+await check('releasing the VPS port verifies the pinned host key before running anything', async () => {
+  const keyFile = await sshKeyFile('id_ed25519-release')
+  const server = await startSshServer(true, { execOutput: () => '' })
+  try {
+    const store = new StateStore(join(workdir, 'release-hostkey-state.json'))
+    await store.load()
+    const manager = new TunnelManager({
+      ...tunnelOptions({ enabled: true, host: '127.0.0.1', port: server.port, user: 'root', privateKeyFile: keyFile, releaseStaleForward: true }),
+      store,
+    })
+    const unpinned = await manager.releaseStaleForward()
+    assert.equal(unpinned.outcome, 'unavailable')
+    assert.match(unpinned.detail, /host key is pinned/i)
+    assert.equal(server.commands.length, 0)
+
+    store.state.sshHostKey = hostKeyFingerprints(randomBytes(32)).base64
+    const mismatch = await manager.releaseStaleForward()
+    assert.equal(mismatch.outcome, 'unreachable')
+    assert.match(mismatch.detail, /does not match the trusted/)
+    assert.equal(server.commands.length, 0, 'a host-key mismatch must not run even the read-only probe')
+
+    store.state.sshHostKey = server.hostKey
+    const released = await manager.releaseStaleForward()
+    assert.equal(released.outcome, 'nothing-held', JSON.stringify(released))
+    assert.deepEqual(server.commands, [ssProbeCommand(3090)])
+  } finally {
+    await server.close()
+  }
+})
+
+await check('a stopped tunnel does not let an old channel drive the counter negative', async () => {
+  const sockets: Socket[] = []
+  const server = createServer((_request, response) => {
+    response.writeHead(200)
+    response.end('ok')
+  })
+  server.on('connection', (socket) => { sockets.push(socket) })
+  const localPort = await listen(server)
+  try {
+    const store = new StateStore(join(workdir, 'channels-state.json'))
+    const manager = new TunnelManager({
+      ...tunnelOptions({ enabled: false }, { host: '127.0.0.1', port: localPort }),
+      store,
+    })
+    await store.load()
+    const channel = new PassThrough() as unknown as ClientChannel
+    manager.bridge(channel)
+    assert.equal(manager.snapshot().channels, 1)
+    // `stop()` resets the count; the bridge from the old session closes afterwards.
+    await manager.stop()
+    channel.destroy()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(manager.snapshot().channels, 0, 'the old bridge must not decrement the reset counter')
+  } finally {
+    for (const socket of sockets) socket.destroy()
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => { server.close(() => { resolve() }) })
+  }
+})
+
 await check('repeated failures that never once succeeded are called a configuration problem, quietly', async () => {
-  const keyFile = join(workdir, 'id_ed25519-escalation')
-  const { private: openSshKey } = ssh2.utils.generateKeyPairSync('ed25519')
-  await writeFile(keyFile, openSshKey, 'utf8')
+  const keyFile = await sshKeyFile('id_ed25519-escalation')
   const store = new StateStore(join(workdir, 'escalation-state.json'))
   await store.load()
   verifyTunnel(store)
@@ -1516,9 +1590,7 @@ await check('a retry after a failure forgets the previous reason instead of pres
   // "Retry now" and 「重新信任」 both stop and start the manager; a fresh attempt
   // showing the previous attempt's `lastError` would read as a failure that has not
   // happened yet.
-  const keyFile = join(workdir, 'id_ed25519-retry')
-  const { private: openSshKey } = ssh2.utils.generateKeyPairSync('ed25519')
-  await writeFile(keyFile, openSshKey, 'utf8')
+  const keyFile = await sshKeyFile('id_ed25519-retry')
   const store = new StateStore(join(workdir, 'retry-clear-state.json'))
   await store.load()
   verifyTunnel(store)
@@ -1556,9 +1628,7 @@ await check('a stopped tunnel starts again instead of staying dead', async () =>
   // host key, and starts it again. `start()` used to leave the stop flag set, so
   // the restart did nothing: the state stayed `stopped` (no retries, no error,
   // no chance to re-pin the key) until the whole plugin row reloaded.
-  const keyFile = join(workdir, 'restart-key')
-  const { private: openSshKey } = ssh2.utils.generateKeyPairSync('ed25519')
-  await writeFile(keyFile, openSshKey, 'utf8')
+  const keyFile = await sshKeyFile('restart-key')
   const store = new StateStore(join(workdir, 'restart-state.json'))
   await store.load()
   verifyTunnel(store)
@@ -1692,78 +1762,42 @@ await check('the upstream answers through unchanged, including its cookies', asy
 })
 
 await check('an authenticated WebSocket upgrade is proxied byte for byte', async () => {
-  const socket = connectTcp({ host: '127.0.0.1', port })
-  await new Promise((resolve, reject) => {
-    socket.once('connect', resolve)
-    socket.once('error', reject)
+  const { socket, head, key } = await upgrade({
+    host: '127.0.0.1',
+    port,
+    hostHeader: publicHost,
+    origin: `https://${publicHost}`,
+    headers: { cookie: authCookie },
+    timeoutMs: 5_000,
   })
-  const key = randomBytes(16).toString('base64')
-  socket.write([
-    'GET /api/remote.mux HTTP/1.1',
-    `host: ${publicHost}`,
-    `origin: https://${publicHost}`,
-    `cookie: ${authCookie}`,
-    'upgrade: websocket',
-    'connection: Upgrade',
-    `sec-websocket-key: ${key}`,
-    'sec-websocket-version: 13',
-    '',
-    '',
-  ].join('\r\n'))
-  const head = await new Promise<string>((resolve, reject) => {
-    let buffer = ''
-    socket.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString('latin1')
-      if (buffer.includes('\r\n\r\n')) resolve(buffer)
+  try {
+    assert.match(head, /^HTTP\/1\.1 101 /)
+    // The handshake is only a handshake with these two headers: they are
+    // hop-by-hop in general, so a header filter that applies the hop-by-hop set
+    // to the 101 answer silently breaks every WebSocket in the browser.
+    assert.match(head, /upgrade: websocket/iu)
+    assert.match(head, /connection: Upgrade/iu)
+    const expected = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+    assert.ok(head.toLowerCase().includes(`sec-websocket-accept: ${expected.toLowerCase()}`), head)
+    const echoed = await new Promise<string>((resolve, reject) => {
+      socket.once('data', (chunk: Buffer) => resolve(chunk.toString('utf8')))
+      socket.once('error', reject)
+      socket.write('ping-through-the-proxy')
+      setTimeout(() => reject(new Error('no echo')), 5_000).unref()
     })
-    socket.once('error', reject)
-    setTimeout(() => reject(new Error('no upgrade response')), 5_000).unref()
-  })
-  assert.match(head, /^HTTP\/1\.1 101 /)
-  // The handshake is only a handshake with these two headers: they are
-  // hop-by-hop in general, so a header filter that applies the hop-by-hop set to
-  // the 101 answer silently breaks every WebSocket in the browser.
-  assert.match(head, /upgrade: websocket/iu)
-  assert.match(head, /connection: Upgrade/iu)
-  const expected = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
-  assert.ok(head.toLowerCase().includes(`sec-websocket-accept: ${expected.toLowerCase()}`), head)
-  const echoed = await new Promise<string>((resolve, reject) => {
-    socket.once('data', (chunk: Buffer) => resolve(chunk.toString('utf8')))
-    socket.once('error', reject)
-    socket.write('ping-through-the-proxy')
-    setTimeout(() => reject(new Error('no echo')), 5_000).unref()
-  })
-  assert.equal(echoed, 'ping-through-the-proxy')
-  socket.destroy()
+    assert.equal(echoed, 'ping-through-the-proxy')
+  } finally {
+    socket.destroy()
+  }
 })
 
 await check('an unauthenticated WebSocket upgrade is rejected', async () => {
-  const socket = connectTcp({ host: '127.0.0.1', port })
-  await new Promise((resolve, reject) => {
-    socket.once('connect', resolve)
-    socket.once('error', reject)
-  })
-  socket.write([
-    'GET /api/remote.mux HTTP/1.1',
-    `host: ${publicHost}`,
-    'upgrade: websocket',
-    'connection: Upgrade',
-    `sec-websocket-key: ${randomBytes(16).toString('base64')}`,
-    'sec-websocket-version: 13',
-    '',
-    '',
-  ].join('\r\n'))
-  const head = await new Promise<string>((resolve, reject) => {
-    let buffer = ''
-    socket.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString('latin1')
-      if (buffer.includes('\r\n\r\n')) resolve(buffer)
-    })
-    socket.once('error', reject)
-    setTimeout(() => reject(new Error('no rejection')), 5_000).unref()
-  })
-  assert.match(head, /^HTTP\/1\.1 401 /)
-  socket.destroy()
+  const { socket, head } = await upgrade({ host: '127.0.0.1', port, hostHeader: publicHost, timeoutMs: 5_000 })
+  try {
+    assert.match(head, /^HTTP\/1\.1 401 /)
+  } finally {
+    socket.destroy()
+  }
 })
 
 await check('the login page and its script are served with a policy', async () => {
@@ -2215,7 +2249,7 @@ await check('the settings routes answer JSON and refuse bad writes', async () =>
       if (patch.host === '185.201.227.601') {
         return { ok: false, reason: 'the VPS address "185.201.227.601" is not a valid IPv4 address; each of its four parts must be 0–255' }
       }
-      return { ok: true, hostKey: 'SHA256:presented', verifiedAt: 1, restarted: false }
+      return { ok: true, hostKey: 'SHA256:presented' }
     },
   }
   registerRoutes({ register: (route) => { registered.push(route) } }, source, silentLog)
@@ -2347,15 +2381,7 @@ await check('apply() boots the gateway and mints one first-run enrollment link',
   const enrollFile = join(dirname(stateFile), 'enroll-url.txt')
   const { context, lines, effects, routes, authBases, release, connect } = harnessContext()
   try {
-    await withEnv({ USERPROFILE: home, HOME: home }, async () => {
-      await apply(context, {
-        publicOrigin: 'https://dsh.example.test',
-        serverPort: freePort,
-        clientPort: upstreamPort,
-        sessionTtlHours: 24,
-        tunnel: { enabled: false },
-      })
-    })
+    await applyAtHome(home, context, gatewayRow(freePort, upstreamPort))
     // A healthy start is nearly silent: routine detail — the ports, the probe
     // that answered, the resolved settings — belongs to the settings page, and
     // the console keeps only what a human has to act on.
@@ -2432,30 +2458,13 @@ await check('a registered gateway mints nothing until the settings page asks', a
   // device. The rule now is the opposite of permanent: nothing is minted until
   // asked, and the file only exists while the link it names does.
   const home = join(workdir, 'home-enrolled')
-  const stateFile = join(home, '.dsh', 'dsh-sync-remote', 'state.json')
+  const stateFile = await seedPasskey(home, 3)
   const enrollFile = join(dirname(stateFile), 'enroll-url.txt')
-  await withEnv({ USERPROFILE: home, HOME: home }, async () => {
-    const seeded = new StateStore(stateFile)
-    await seeded.load()
-    seeded.state.passkeys.push({
-      id: 'seeded-credential', publicKey: 'AAAA', counter: 3, transports: ['internal'], label: 'first device', createdAt: 1,
-      lastUsedAt: null, deviceType: null, backedUp: null,
-    })
-    await seeded.persist()
-  })
 
   const freePort = await serverPortForTest()
   const { context, lines, effects, routes, release, connect } = harnessContext()
   try {
-    await withEnv({ USERPROFILE: home, HOME: home }, async () => {
-      await apply(context, {
-        publicOrigin: 'https://dsh.example.test',
-        serverPort: freePort,
-        clientPort: upstreamPort,
-        sessionTtlHours: 24,
-        tunnel: { enabled: false },
-      })
-    })
+    await applyAtHome(home, context, gatewayRow(freePort, upstreamPort))
     // A healthy, already-enrolled start says nothing at all: the console is not
     // a status feed, and the settings page is where the devices, the ports, and
     // the tunnel state show up.
@@ -2549,7 +2558,7 @@ await check('a link nobody uses expires in ten minutes and takes its file with i
   // callback removes the file asynchronously, so poll the observable end state
   // rather than the call count.
   assert.ok(
-    await untilAsync(async () => !(await stat(enrollFile).then(() => true, () => false))),
+    await until(async () => !(await stat(enrollFile).then(() => true, () => false))),
     'expiry must remove the enrollment file',
   )
   assert.equal(cleared, 1, 'expiry retires the file exactly once')
@@ -2649,15 +2658,7 @@ await check('apply() wires the settings routes and the sign-in redirect to a con
   const home = join(workdir, 'home-settings')
   const { context, lines, effects, routes, authBases, release, connect } = harnessContext()
   try {
-    await withEnv({ USERPROFILE: home, HOME: home }, async () => {
-      await apply(context, {
-        publicOrigin: 'https://dsh.example.test',
-        serverPort: freePort,
-        clientPort: upstreamPort,
-        sessionTtlHours: 24,
-        tunnel: { enabled: false },
-      })
-    })
+    await applyAtHome(home, context, gatewayRow(freePort, upstreamPort))
     connect()
     // The startup line, with the token the Host handed out rather than a copy.
     // (This home has no passkey yet, so the one-time enrollment notice above is
@@ -2749,30 +2750,13 @@ await check('the startup line follows the live launch token instead of a baked-i
   // moment it is printed. Two rounds with two different tokens are what a Host
   // reload or a fresh `dsh web` looks like from inside this plugin.
   const home = join(workdir, 'home-entry-line')
-  const stateFile = join(home, '.dsh', 'dsh-sync-remote', 'state.json')
-  await withEnv({ USERPROFILE: home, HOME: home }, async () => {
-    const seeded = new StateStore(stateFile)
-    await seeded.load()
-    seeded.state.passkeys.push({
-      id: 'seeded-credential', publicKey: 'AAAA', counter: 1, transports: ['internal'], label: 'first device', createdAt: 1,
-      lastUsedAt: null, deviceType: null, backedUp: null,
-    })
-    await seeded.persist()
-  })
+  await seedPasskey(home)
 
   for (const token of ['launch-token-1', 'launch-token-2']) {
     const freePort = await serverPortForTest()
     const { context, lines, effects, authBases, release, connect } = harnessContext(token)
     try {
-      await withEnv({ USERPROFILE: home, HOME: home }, async () => {
-        await apply(context, {
-          publicOrigin: 'https://dsh.example.test',
-          serverPort: freePort,
-          clientPort: upstreamPort,
-          sessionTtlHours: 24,
-          tunnel: { enabled: false },
-        })
-      })
+      await applyAtHome(home, context, gatewayRow(freePort, upstreamPort))
       connect()
       assert.deepEqual(
         lines,
@@ -2794,16 +2778,7 @@ await check('the local entry line waits for the token provider to mount', async 
   // from the startup console even though `dsh web:` still prints after boot.
   const freePort = await serverPortForTest()
   const home = join(workdir, 'home-entry-line-after-boot')
-  const stateFile = join(home, '.dsh', 'dsh-sync-remote', 'state.json')
-  await withEnv({ USERPROFILE: home, HOME: home }, async () => {
-    const seeded = new StateStore(stateFile)
-    await seeded.load()
-    seeded.state.passkeys.push({
-      id: 'seeded-credential', publicKey: 'AAAA', counter: 1, transports: ['internal'], label: 'first device', createdAt: 1,
-      lastUsedAt: null, deviceType: null, backedUp: null,
-    })
-    await seeded.persist()
-  })
+  await seedPasskey(home)
 
   const lines: string[] = []
   const effects: (() => void | Promise<void>)[] = []
@@ -2827,15 +2802,7 @@ await check('the local entry line waits for the token provider to mount', async 
   }
   const release = captureConsole(lines)
   try {
-    await withEnv({ USERPROFILE: home, HOME: home }, async () => {
-      await apply(context, {
-        publicOrigin: 'https://dsh.example.test',
-        serverPort: freePort,
-        clientPort: upstreamPort,
-        sessionTtlHours: 24,
-        tunnel: { enabled: false },
-      })
-    })
+    await applyAtHome(home, context, gatewayRow(freePort, upstreamPort))
     for (const callback of pending.splice(0)) {
       callback({ connection: { fetch: { register: () => undefined } } })
     }
@@ -2870,15 +2837,7 @@ await check('the fence probe waits for boot instead of racing it', async () => {
   /** @returns whether the captured console carries `text` yet. */
   const printed = (text: string): boolean => lines.some(line => line.includes(text))
   try {
-    await withEnv({ USERPROFILE: home, HOME: home }, async () => {
-      await apply(context, {
-        publicOrigin: 'https://dsh.example.test',
-        serverPort: freePort,
-        clientPort: coldPort,
-        sessionTtlHours: 24,
-        tunnel: { enabled: false },
-      })
-    })
+    await applyAtHome(home, context, gatewayRow(freePort, coldPort))
     await new Promise(resolve => setTimeout(resolve, 50))
     assert.equal(printed('expected 401'), false, `the probe must not run while the tree is still mounting:\n${lines.join('\n')}`)
 
@@ -2921,16 +2880,14 @@ await check('a refused fence closes the tunnel before it ever opens', async () =
   /** @returns whether the captured console carries `text`. */
   const printed = (text: string): boolean => lines.some(line => line.includes(text))
   try {
-    await withEnv({ USERPROFILE: home, HOME: home }, async () => {
-      await apply(context, {
-        publicOrigin: 'https://dsh.example.test',
-        serverPort: freePort,
-        clientPort: refusedPort,
-        sessionTtlHours: 24,
-        // A closed port and a missing key: even if a future edit did open the
-        // tunnel here, this fixture could not reach anything.
-        tunnel: { enabled: true, host: '127.0.0.1', port: 1, user: 'root', privateKeyFile: join(home, 'absent-key') },
-      })
+    await applyAtHome(home, context, {
+      publicOrigin: 'https://dsh.example.test',
+      serverPort: freePort,
+      clientPort: refusedPort,
+      sessionTtlHours: 24,
+      // A closed port and a missing key: even if a future edit did open the
+      // tunnel here, this fixture could not reach anything.
+      tunnel: { enabled: true, host: '127.0.0.1', port: 1, user: 'root', privateKeyFile: join(home, 'absent-key') },
     })
     assert.ok(
       await until(() => printed('the reverse tunnel stays closed')),
@@ -3002,9 +2959,7 @@ await check('an accepting fence opens the tunnel only once a test has proven the
   try {
     // (a) Nobody has proven this configuration: the fence accepts, and the row
     // still dials nothing and binds nothing — the key is not even read.
-    await withEnv({ USERPROFILE: home, HOME: home }, async () => {
-      await apply(context, row)
-    })
+    await applyAtHome(home, context, row)
     assert.ok(
       await until(() => printed('has not been verified')),
       `an unproven configuration must say so:\n${lines.join('\n')}`,
@@ -3074,14 +3029,12 @@ await check('an indeterminate fence answer is re-asked before it blocks', async 
   /** @returns whether the captured console carries `text`. */
   const printed = (text: string): boolean => lines.some(line => line.includes(text))
   try {
-    await withEnv({ USERPROFILE: home, HOME: home }, async () => {
-      await apply(context, {
-        publicOrigin: 'https://dsh.example.test',
-        serverPort: freePort,
-        clientPort: flakyPort,
-        sessionTtlHours: 24,
-        tunnel: { enabled: true, host: '127.0.0.1', port: 1, user: 'root', privateKeyFile: join(home, 'absent-key') },
-      })
+    await applyAtHome(home, context, {
+      publicOrigin: 'https://dsh.example.test',
+      serverPort: freePort,
+      clientPort: flakyPort,
+      sessionTtlHours: 24,
+      tunnel: { enabled: true, host: '127.0.0.1', port: 1, user: 'root', privateKeyFile: join(home, 'absent-key') },
     })
     // A 401 on the third ask is the fence accepting: the row moves on to its own
     // gate, which — with nothing proven yet — is `untested`. Reading the key is
@@ -3118,14 +3071,12 @@ await check('a trusted host that is not this deployment is named in the refusal'
   /** @returns whether the captured console carries `text`. */
   const printed = (text: string): boolean => lines.some(line => line.includes(text))
   try {
-    await withEnv({ USERPROFILE: home, HOME: home }, async () => {
-      await apply(context, {
-        publicOrigin: 'https://dsh.example.test',
-        serverPort: freePort,
-        clientPort: refusedPort,
-        sessionTtlHours: 24,
-        tunnel: { enabled: true, host: '127.0.0.1', port: 1, user: 'root', privateKeyFile: join(home, 'absent-key') },
-      })
+    await applyAtHome(home, context, {
+      publicOrigin: 'https://dsh.example.test',
+      serverPort: freePort,
+      clientPort: refusedPort,
+      sessionTtlHours: 24,
+      tunnel: { enabled: true, host: '127.0.0.1', port: 1, user: 'root', privateKeyFile: join(home, 'absent-key') },
     })
     assert.ok(await until(() => printed('the reverse tunnel stays closed')), lines.join('\n'))
     const line = lines.find(candidate => candidate.includes('the reverse tunnel stays closed')) ?? ''

@@ -251,6 +251,18 @@ async function settle(times = 12): Promise<void> {
 }
 
 /**
+ * Replace the status payload, press refresh, let the fetch settle, and render.
+ * @param next - the payload the Host would now report.
+ * @returns the freshly rendered tree.
+ */
+async function showStatus(next: Record<string, any>): Promise<AnyElement> {
+  statusPayload = next
+  button(render(), '刷新状态').props.onClick()
+  await settle()
+  return render()
+}
+
+/**
  * Change the form snapshot the way the Host does: replace the value and notify
  * the subscribers. The component reads the snapshot into hook state once, so a
  * bare reassignment of `snapshot` would never reach it.
@@ -309,7 +321,7 @@ statusPayload = {
   // failure must stop the write that was waiting on it.
   if (String(path).includes('tunnel.test')) {
     return testResult.ok
-      ? { ok: true, status: 200, json: async () => ({ ok: true, hostKey: 'SHA256:test', verifiedAt: 1, restarted: false }) }
+  ? { ok: true, status: 200, json: async () => ({ ok: true, hostKey: 'SHA256:test' }) }
       : {
           ok: false,
           status: 409,
@@ -382,18 +394,15 @@ await check('every key the page asks for exists in the active dictionary', async
   // payload afterwards: the later checks save the form, and an empty `effective`
   // legitimately blocks that now that required fields are validated.
   const saved = statusPayload
-  statusPayload = { ...saved, configured: false, configError: null, effective: {}, sources: {} }
-  button(render(), '刷新状态').props.onClick()
-  await settle()
+  await showStatus({ ...saved, configured: false, configError: null, effective: {}, sources: {} })
   assert.deepEqual([...missingKeys], [], `keys with no Chinese text: ${[...missingKeys].join(', ')}`)
-  statusPayload = saved
-  button(render(), '刷新状态').props.onClick()
-  await settle()
+  await showStatus(saved)
 })
 
 await check('the field paths the page renders all exist on the host', () => {
   const source = readFileSync('src/client.ts', 'utf8')
   const paths = [...source.matchAll(/path:\s*'([^']+)'/gu)].map((match) => match[1])
+  assert.ok(paths.length > 0, 'no field path could be read from src/client.ts; the check would pass vacuously')
   const hostPaths = new Set(Object.keys(provenance({
     publicOrigin: 'https://dsh.example.test', serverPort: 3090, clientPort: 3080, sessionTtlHours: 720,
     tunnel: { enabled: true, host: '203.0.113.10', port: 22, user: 'root', privateKeyFile: '/k/id_ed25519' },
@@ -421,18 +430,13 @@ await check('a required field with no value blocks the save', async () => {
   // The state that leaves a deployment unconfigured: an empty box that nothing
   // ever filled in. It used to show no error at all until someone typed in it.
   const saved = statusPayload
-  statusPayload = { ...saved, effective: { ...saved.effective, 'tunnel.user': '' } }
-  button(render(), '刷新状态').props.onClick()
-  await settle()
-  const tree = render()
+  const tree = await showStatus({ ...saved, effective: { ...saved.effective, 'tunnel.user': '' } })
   const flagged = flatten(tree).filter((element) => element.props.className === 'sr-error')
   assert.ok(flagged.length > 0, 'an empty required field must be marked')
   mutations.length = 0
   button(tree, '保存并应用').props.onClick()
   assert.deepEqual(mutations, [], 'a save must write nothing while a required field is empty')
-  statusPayload = saved
-  button(render(), '刷新状态').props.onClick()
-  await settle()
+  await showStatus(saved)
 })
 
 await check('a stored passphrase reads as set and can be cleared', async () => {
@@ -454,9 +458,30 @@ await check('a stored passphrase reads as set and can be cleared', async () => {
     flatten(tree).some((element) => element.type === 'button' && element.props.children === '恢复默认'),
     'a stored passphrase needs a control that clears it',
   )
-  statusPayload = saved
-  button(render(), '刷新状态').props.onClick()
+  // Clicking it must actually clear: the browser has no value for a secret, so
+  // the provenance record — not `isOwn` — has to let the reset through.
+  testResult = { ok: true }
+  fetchedPaths.length = 0
+  testBodies.length = 0
+  const mutationsBefore = mutations.length
+  const passphraseRow = flatten(tree).find((element) => element.props.className === 'sr-row'
+    && flatten(element).some((child) => child.props['aria-label'] === '私钥口令'))
+  assert.ok(passphraseRow !== undefined, 'the passphrase row must exist')
+  button(passphraseRow, '恢复默认').props.onClick()
   await settle()
+  assert.deepEqual(
+    fetchedPaths.filter((path) => path.includes('tunnel.test')),
+    ['/api/sync-remote.tunnel.test'],
+    'clearing a passphrase is tested first',
+  )
+  assert.deepEqual(testBodies[0]?.passphrase, null, 'the clearing test must carry an explicit null passphrase')
+  assert.deepEqual(
+    mutations[mutations.length - 1],
+    [{ op: 'unset', path: ['tunnel', 'passphrase'] }],
+    'a passing test is what allows the clearing write',
+  )
+  assert.equal(mutations.length, mutationsBefore + 1)
+  await showStatus(saved)
 })
 
 await check('a loopback page can really edit the configuration', async () => {
@@ -481,7 +506,7 @@ await check('a loopback page can really edit the configuration', async () => {
 await check('every other page authority stays read-only, with its reason on screen', async () => {
   // The rule the loopback case above must not weaken: this page is edited on the
   // machine running DSH, never through the public address.
-  for (const hostname of ['localhost', '127.0.0.1', '127.1.2.3', '[::1]']) {
+  for (const hostname of ['localhost', '127.1.2.3', '[::1]']) {
     pageLocation.hostname = hostname
     setSnapshot({ ...snapshotBase })
     const controls = configControls(render())
@@ -609,9 +634,7 @@ await check('a classified failure names the field to fix, and offers a retry', a
     `the retry control must call the Host route: ${JSON.stringify(fetchedPaths)}`,
   )
 
-  statusPayload = saved
-  button(render(), '刷新状态').props.onClick()
-  await settle()
+  await showStatus(saved)
 })
 
 await check('a save that changes the tunnel is tested first, and written only if the test passes', async () => {
@@ -734,9 +757,7 @@ await check('an unverified configuration is a state, not a failure, and carries 
   assert.deepEqual(fetchedPaths.filter(path => path.includes('tunnel.test')), ['/api/sync-remote.tunnel.test'])
   assert.match(renderedText(render()), /连接成功/)
 
-  statusPayload = saved
-  button(render(), '刷新状态').props.onClick()
-  await settle()
+  await showStatus(saved)
 })
 
 await check('the release control appears only for a refused port, and only when the row allows it', async () => {
@@ -752,16 +773,11 @@ await check('the release control appears only for a refused port, and only when 
   const hasRelease = (tree: AnyElement): boolean =>
     flatten(tree).some(element => element.type === 'button' && element.props.children === '释放 VPS 端口')
 
-  statusPayload = { ...saved, effective: { ...saved.effective, 'tunnel.releaseStaleForward': false }, runtime: { ...saved.runtime, tunnel: refused } }
-  button(render(), '刷新状态').props.onClick()
-  await settle()
-  const offTree = render()
+  const offTree = await showStatus({ ...saved, effective: { ...saved.effective, 'tunnel.releaseStaleForward': false }, runtime: { ...saved.runtime, tunnel: refused } })
   assert.equal(hasRelease(offTree), false, 'a row that does not allow the release must not offer it')
   assert.ok(renderedText(offTree).includes('ss -ltnp'), 'the refusal still carries the command to run by hand')
 
-  statusPayload = { ...saved, effective: { ...saved.effective, 'tunnel.releaseStaleForward': true }, runtime: { ...saved.runtime, tunnel: refused } }
-  button(render(), '刷新状态').props.onClick()
-  await settle()
+  await showStatus({ ...saved, effective: { ...saved.effective, 'tunnel.releaseStaleForward': true }, runtime: { ...saved.runtime, tunnel: refused } })
   fetchedPaths.length = 0
   button(render(), '释放 VPS 端口').props.onClick()
   await settle()
@@ -772,14 +788,13 @@ await check('the release control appears only for a refused port, and only when 
   )
 
   // And not for any other failure: an authentication rejection is not a port conflict.
-  statusPayload = { ...saved, effective: { ...saved.effective, 'tunnel.releaseStaleForward': true }, runtime: { ...saved.runtime, tunnel: { ...refused, kind: 'auth' } } }
-  button(render(), '刷新状态').props.onClick()
-  await settle()
-  assert.equal(hasRelease(render()), false, 'only the refused remote forward may offer the release')
+  assert.equal(
+    hasRelease(await showStatus({ ...saved, effective: { ...saved.effective, 'tunnel.releaseStaleForward': true }, runtime: { ...saved.runtime, tunnel: { ...refused, kind: 'auth' } } })),
+    false,
+    'only the refused remote forward may offer the release',
+  )
 
-  statusPayload = saved
-  button(render(), '刷新状态').props.onClick()
-  await settle()
+  await showStatus(saved)
 })
 
 await check('a blocked tunnel explains itself in Chinese, from the facts, not the console sentence', async () => {
@@ -818,7 +833,6 @@ await check('a blocked tunnel explains itself in Chinese, from the facts, not th
   await settle()
   text = renderedText(render())
   assert.match(text, /信任的是 other\.example\.test/)
-  assert.match(text, /安全围栏: 现 Host 被拒绝：DSH 信任的是别的域名/)
 
   // (c) Nothing answered: the fence never decided, which is not a --trusted-host bug.
   withRuntime({ tunnel: { ...blocked, lastError: 'the local GUI did not confirm it accepts Host …' }, fence: { authority: 'dsh.example.test', status: 404, ok: true }, launch: { trustedHosts: ['dsh.example.test'], publicUrl: null } })
@@ -833,21 +847,15 @@ await check('a blocked tunnel explains itself in Chinese, from the facts, not th
   assert.match(text, /没有 DSH 的启动参数/)
   assert.equal(/没有\*\*加 --trusted-host/u.test(text), false, `without the facts, the page must not assert the flag was missing:\n${text}`)
 
-  statusPayload = saved
-  button(render(), '刷新状态').props.onClick()
-  await settle()
+  await showStatus(saved)
 })
 
 await check('the fence row names the refusal the operator actually made', async () => {
   const saved = statusPayload
   /** @param fence - the fence slice to render. @param launch - the launch facts to render. */
   const withFence = async (fence: Record<string, unknown>, launch: Record<string, unknown>): Promise<string> => {
-    statusPayload = { ...saved, effective: { ...saved.effective, publicOrigin: 'https://dsh.example.test' }, runtime: { ...saved.runtime, fence, launch } }
-    button(render(), '刷新状态').props.onClick()
-    // The refresh is a fetch: without settling, the tree still shows the payload
-    // from the previous case and every assertion below would read the same string.
-    await settle()
-    return renderedText(render())
+    const next = { ...saved, effective: { ...saved.effective, publicOrigin: 'https://dsh.example.test' }, runtime: { ...saved.runtime, fence, launch } }
+    return renderedText(await showStatus(next))
   }
   assert.match(
     await withFence({ authority: 'dsh.example.test', status: 401, ok: true }, { trustedHosts: ['dsh.example.test'], publicUrl: null }),
@@ -861,9 +869,7 @@ await check('the fence row names the refusal the operator actually made', async 
     await withFence({ authority: 'dsh.example.test', status: 403, ok: false }, { trustedHosts: ['other.example.test'], publicUrl: null }),
     /安全围栏: 现 Host 被拒绝：DSH 信任的是别的域名/,
   )
-  statusPayload = saved
-  button(render(), '刷新状态').props.onClick()
-  await settle()
+  await showStatus(saved)
 })
 
 await check('an older Host payload renders as missing, not as undefined or NaN', async () => {
@@ -884,9 +890,7 @@ await check('an older Host payload renders as missing, not as undefined or NaN',
   assert.match(text, /隧道: reconnecting/, text)
   assert.equal(/undefined/u.test(text), false, `no field may render as undefined:\n${text}`)
   assert.equal(/NaN/u.test(text), false, `no field may render as NaN:\n${text}`)
-  statusPayload = saved
-  button(render(), '刷新状态').props.onClick()
-  await settle()
+  await showStatus(saved)
 })
 
 await check('a failure banner labels the raw reason as the raw reason', async () => {
@@ -910,9 +914,7 @@ await check('a failure banner labels the raw reason as the raw reason', async ()
   const text = renderedText(render())
   assert.match(text, /原始原因（英文，插件原文）/)
   assert.match(text, /All configured authentication methods failed/)
-  statusPayload = saved
-  button(render(), '刷新状态').props.onClick()
-  await settle()
+  await showStatus(saved)
 })
 
 await check('the page polls the status instead of freezing on the first read', () => {

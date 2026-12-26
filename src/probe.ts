@@ -42,12 +42,11 @@ import { randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http'
 import { request as httpsRequest } from 'node:https'
-import { connect as connectTcp, type Socket } from 'node:net'
-import { Client, type ClientChannel } from 'ssh2'
+import { Client } from 'ssh2'
 import { tunnelHostProblem, type ResolvedConfig } from './config.ts'
 import {
   classifySshFailure, describeForwardFailure, fingerprintMatches, hostKeyFingerprints, keyRejectedMessage,
-  type TunnelFailureKind,
+  pipeChannel, sshConnectionOptions, type TunnelFailureKind,
 } from './tunnel.ts'
 import type { Logger } from './types.ts'
 
@@ -66,7 +65,6 @@ export type ProbeCode =
   | 'key-read'
   | 'key-rejected'
   | TunnelFailureKind
-  | 'forward-refused'
   | 'public-unreachable'
   | 'public-port-mismatch'
   /** Something that is not this deployment answered the public address. */
@@ -89,7 +87,6 @@ export interface ProbeResult {
   hostKey: string | null
   /** Which proof the public stage used: a transient forward, or the live chain. */
   publicCheck: 'forward' | 'live' | null
-  elapsedMs: number
 }
 
 /** What one test tries to prove. */
@@ -154,7 +151,6 @@ interface ProofTarget {
  * @returns the outcome; never rejects.
  */
 export async function probeTunnel(candidate: ProbeCandidate): Promise<ProbeResult> {
-  const started = Date.now()
   const { config, pin, liveRemotePort, statusToken, log } = candidate
   const tunnel = config.tunnel
   /** @returns the failed result for one stage. */
@@ -164,10 +160,10 @@ export async function probeTunnel(candidate: ProbeCandidate): Promise<ProbeResul
     evidence: string,
     hostKey: string | null = null,
     publicCheck: 'forward' | 'live' | null = null,
-  ): ProbeResult => ({ ok: false, stage, code, evidence, hostKey, publicCheck, elapsedMs: Date.now() - started })
+  ): ProbeResult => ({ ok: false, stage, code, evidence, hostKey, publicCheck })
   /** @returns the passing result. */
   const passed = (hostKey: string | null, publicCheck: 'forward' | 'live'): ProbeResult =>
-    ({ ok: true, stage: null, code: null, evidence: null, hostKey, publicCheck, elapsedMs: Date.now() - started })
+    ({ ok: true, stage: null, code: null, evidence: null, hostKey, publicCheck })
 
   // 1. syntax, offline.
   const file = tunnel.privateKeyFile
@@ -206,7 +202,7 @@ export async function probeTunnel(candidate: ProbeCandidate): Promise<ProbeResul
     if (liveHoldsIt) {
       // The running tunnel already owns that port, so this test must use the live
       // chain for its proof instead of binding a second time.
-      const live = await checkPublicLive(config, statusToken)
+      const live = await checkPublic(config, { mode: 'live', statusToken })
       return live.ok ? passed(session.hostKey, 'live') : failed('public', live.code, live.evidence, session.hostKey, 'live')
     }
     target = await listenProofTarget()
@@ -214,7 +210,7 @@ export async function probeTunnel(candidate: ProbeCandidate): Promise<ProbeResul
     const forwarded = await forwardRemote(client, remotePort)
     if (!forwarded.ok) return failed('forward', 'forward-refused', forwarded.evidence, session.hostKey, 'forward')
     bound = true
-    const publicResult = await checkPublicNonce(config, target)
+    const publicResult = await checkPublic(config, { mode: 'nonce', target })
     return publicResult.ok ? passed(session.hostKey, 'forward') : failed('public', publicResult.code, publicResult.evidence, session.hostKey, 'forward')
   } finally {
     if (bound) releaseForward(client, remotePort)
@@ -266,6 +262,10 @@ function openSession(input: { config: ResolvedConfig; pin: string | null; privat
     const timer = setTimeout(() => {
       finish({ ok: false, code: 'handshake-timeout', evidence: `no SSH answer from ${tunnel.host as string}:${String(tunnel.port)} within ${String(tunnel.readyTimeoutMs)} ms` })
     }, tunnel.readyTimeoutMs + PROBE_GRACE_MS)
+    /** @param fallback - the answer when the host key was not the problem. */
+    const failedFrom = (fallback: { code: ProbeCode; evidence: string }): void => {
+      finish(pinProblem === null ? { ok: false, ...fallback } : { ok: false, code: 'host-key', evidence: pinProblem })
+    }
     client.on('ready', () => {
       if (settled) {
         client.end()
@@ -277,24 +277,15 @@ function openSession(input: { config: ResolvedConfig; pin: string | null; privat
     })
     client.on('error', (error) => {
       const level = (error as Error & { level?: string }).level ?? 'error'
-      finish(pinProblem === null
-        ? { ok: false, code: classifySshFailure(level, error.message), evidence: `${level}: ${error.message}` }
-        : { ok: false, code: 'host-key', evidence: pinProblem })
+      failedFrom({ code: classifySshFailure(level, error.message), evidence: `${level}: ${error.message}` })
     })
     client.on('close', () => {
       if (settled) return
-      finish(pinProblem === null
-        ? { ok: false, code: 'dropped', evidence: 'the SSH session closed before it was ready' }
-        : { ok: false, code: 'host-key', evidence: pinProblem })
+      failedFrom({ code: 'dropped', evidence: 'the SSH session closed before it was ready' })
     })
     try {
       client.connect({
-        host: tunnel.host as string,
-        port: tunnel.port,
-        username: tunnel.user as string,
-        privateKey,
-        passphrase: tunnel.passphrase,
-        readyTimeout: tunnel.readyTimeoutMs,
+        ...sshConnectionOptions(tunnel, privateKey),
         hostVerifier: (key: Buffer) => {
           const prints = hostKeyFingerprints(key)
           presented = prints.base64
@@ -376,21 +367,7 @@ function bridgeToProof(client: Client, remotePort: number, localPort: number): v
       reject()
       return
     }
-    const channel: ClientChannel = accept()
-    const socket: Socket = connectTcp({ host: '127.0.0.1', port: localPort })
-    let closed = false
-    const finish = (): void => {
-      if (closed) return
-      closed = true
-      channel.destroy()
-      socket.destroy()
-    }
-    channel.on('error', finish)
-    socket.on('error', finish)
-    channel.on('close', finish)
-    socket.on('close', finish)
-    channel.pipe(socket)
-    socket.pipe(channel)
+    pipeChannel(accept(), '127.0.0.1', localPort)
   })
 }
 
@@ -433,62 +410,26 @@ function releaseForward(client: Client, port: number): void {
   }
 }
 
-/**
- * The public round trip that proves the whole chain, through the test's own forward.
- * @param config - the candidate settings.
- * @param target - the nonce server the forward is bridged to.
- * @returns whether the answer carried this test's nonce.
- */
-async function checkPublicNonce(config: ResolvedConfig, target: ProofTarget): Promise<{ ok: true } | { ok: false; code: ProbeCode; evidence: string }> {
-  const url = `${config.publicOrigin}${PROBE_PATH}${target.nonce}`
-  const answer = await requestPublic(url)
-  const described = `${url} → ${describeAnswer(answer)}`
-  if (answer.kind === 'timeout') {
-    return { ok: false, code: 'public-no-answer', evidence: `${described}: the public address did not answer within ${String(PUBLIC_TIMEOUT_MS)} ms` }
-  }
-  if (answer.kind === 'error') {
-    return { ok: false, code: 'public-unreachable', evidence: `${described}: this machine cannot reach its own public address (DNS, TLS, or network)` }
-  }
-  if (answer.status === 502 || answer.status === 504) {
-    return {
-      ok: false,
-      code: 'public-port-mismatch',
-      evidence: `${described}: the front door reached the VPS but nothing was listening on 127.0.0.1:${String(config.tunnel.remotePort)} — `
-        + 'make sure Nginx proxy_pass names the same port as 服务端端口 / serverPort (the test was listening on it right now)',
-    }
-  }
-  if (answer.status !== 200 || !answer.body.includes(target.nonce)) {
-    // Anything that answers here is *not* this deployment: the nonce server behind this
-    // test's own forward returns 200 with the nonce for every path and method, so a
-    // different status — or a 200 without the nonce — necessarily came from another
-    // upstream or from Nginx itself. A missing `server_name` for this domain falls
-    // through to the default site, which is exactly how a deployment ends up served by
-    // somebody else's vhost while its own tunnel port stays unreachable.
-    return {
-      ok: false,
-      code: 'public-other-upstream',
-      evidence: `${described}: Nginx handed ${config.publicOrigin} to something that is not this deployment — `
-        + `nothing on the VPS reached 127.0.0.1:${String(config.tunnel.remotePort)} (a missing or wrong server_name falls through to the default site)`,
-    }
-  }
-  return { ok: true }
-}
+/** How the public stage proves this deployment answered. */
+type PublicProof =
+  | { mode: 'nonce'; target: ProofTarget }
+  | { mode: 'live'; statusToken: string | null }
 
 /**
- * The public proof when the running tunnel already holds the remote port.
- *
- * A second bind is impossible, so the test asks the live chain for something only
- * this gateway can produce: the read-only status endpoint (signed by the state
- * file's token), or — when no token is available — the sign-in page's policy
- * header.
+ * Prove the public round trip: through the test's own forward with a nonce
+ * only this process knows, or through the live chain when the running tunnel
+ * already holds the remote port (the read-only status endpoint, or — without a
+ * token — the sign-in page's policy header).
  * @param config - the candidate settings.
- * @param statusToken - the state file's read-only status token, when there is one.
- * @returns whether the live chain answered as this deployment.
+ * @param proof - which of the two proofs to attempt.
+ * @returns whether the public answer came from this deployment.
  */
-async function checkPublicLive(config: ResolvedConfig, statusToken: string | null): Promise<{ ok: true } | { ok: false; code: ProbeCode; evidence: string }> {
-  const useStatus = statusToken !== null && statusToken !== ''
-  const url = useStatus ? `${config.publicOrigin}/status` : `${config.publicOrigin}/signin`
-  const answer = await requestPublic(url, useStatus ? { 'x-dsh-gw-status': statusToken as string } : {})
+async function checkPublic(config: ResolvedConfig, proof: PublicProof): Promise<{ ok: true } | { ok: false; code: ProbeCode; evidence: string }> {
+  const useStatus = proof.mode === 'live' && proof.statusToken !== null && proof.statusToken !== ''
+  const url = proof.mode === 'live'
+    ? useStatus ? `${config.publicOrigin}/status` : `${config.publicOrigin}/signin`
+    : `${config.publicOrigin}${PROBE_PATH}${proof.target.nonce}`
+  const answer = await requestPublic(url, useStatus ? { 'x-dsh-gw-status': proof.statusToken as string } : {})
   const described = `${url} → ${describeAnswer(answer)}`
   if (answer.kind === 'timeout') {
     return { ok: false, code: 'public-no-answer', evidence: `${described}: the public address did not answer within ${String(PUBLIC_TIMEOUT_MS)} ms` }
@@ -500,9 +441,27 @@ async function checkPublicLive(config: ResolvedConfig, statusToken: string | nul
     return {
       ok: false,
       code: 'public-port-mismatch',
-      evidence: `${described}: the front door reached the VPS but the tunnel on 127.0.0.1:${String(config.tunnel.remotePort)} did not answer — `
-        + 'check that Nginx proxy_pass names the same port as 服务端端口 / serverPort',
+      evidence: `${described}: the front door reached the VPS but ` + (proof.mode === 'live'
+        ? `the tunnel on 127.0.0.1:${String(config.tunnel.remotePort)} did not answer — check that Nginx proxy_pass names the same port as 服务端端口 / serverPort`
+        : `nothing was listening on 127.0.0.1:${String(config.tunnel.remotePort)} — make sure Nginx proxy_pass names the same port as 服务端端口 / serverPort (the test was listening on it right now)`),
     }
+  }
+  if (proof.mode === 'nonce') {
+    if (answer.status !== 200 || !answer.body.includes(proof.target.nonce)) {
+      // Anything that answers here is *not* this deployment: the nonce server
+      // behind this test's own forward returns 200 with the nonce for every path
+      // and method, so another status (or a 200 without the nonce) came from
+      // another upstream or from Nginx itself. A missing `server_name` falls
+      // through to the default site, which is how a deployment ends up served by
+      // somebody else's vhost while its own tunnel port stays unreachable.
+      return {
+        ok: false,
+        code: 'public-other-upstream',
+        evidence: `${described}: Nginx handed ${config.publicOrigin} to something that is not this deployment — `
+          + `nothing on the VPS reached 127.0.0.1:${String(config.tunnel.remotePort)} (a missing or wrong server_name falls through to the default site)`,
+      }
+    }
+    return { ok: true }
   }
   if (answer.status !== 200) {
     // The live chain is this deployment's own tunnel, so a refusal here is the gateway

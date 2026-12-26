@@ -121,7 +121,7 @@ export interface RouteSource {
    * @returns the presented host key on success, or which stage failed and why.
    */
   testTunnel(patch: TunnelTestPatch): Promise<
-    | { ok: true; hostKey: string | null; verifiedAt: number; restarted: boolean }
+    | { ok: true; hostKey: string | null }
     | { ok: false; reason: string; stage?: string; code?: string; evidence?: string }
   >
   /**
@@ -199,6 +199,40 @@ function parseTunnelTestPatch(body: unknown): { patch: TunnelTestPatch } | { err
   return { patch }
 }
 
+/** @returns one failure's message, whatever was thrown. */
+function reasonOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Register one route in the shape the Fetch registry takes.
+ * @param registry - the fetch registry to register into.
+ * @param path - exact route path.
+ * @param methods - methods the route accepts.
+ * @param fetch - handler.
+ */
+function route(registry: RouteRegistry, path: string, methods: FetchRoute['methods'], fetch: (request: Request) => Promise<Response>): void {
+  registry.register({ path, methods, requestBody: 'buffered', fetch })
+}
+
+/**
+ * Run one handler, turning an unexpected throw into the logged 500 JSON the
+ * settings page expects. Domain refusals (400/409) stay inside `run`.
+ * @param log - operator-facing log.
+ * @param failure - log sentence, without the trailing colon and reason.
+ * @param answer - browser-facing sentence, without the "; see the DSH log" suffix.
+ * @param run - the handler.
+ * @returns the handler's response, or the failure response.
+ */
+async function guard(log: Logger, failure: string, answer: string, run: () => Promise<Response>): Promise<Response> {
+  try {
+    return await run()
+  } catch (error) {
+    log.error(`dsh-sync-remote: ${failure}: ${reasonOf(error)}`)
+    return json({ error: `${answer}; see the DSH log` }, 500)
+  }
+}
+
 /**
  * Register every route.
  * @param registry - the fetch registry to register into.
@@ -206,139 +240,63 @@ function parseTunnelTestPatch(body: unknown): { patch: TunnelTestPatch } | { err
  * @param log - operator-facing log for failures the browser should not read.
  */
 export function registerRoutes(registry: RouteRegistry, source: RouteSource, log: Logger): void {
-  registry.register({
-    path: STATUS_PATH,
-    methods: ['GET'],
-    requestBody: 'buffered',
-    fetch: async () => {
-      try {
-        return json(await source.status())
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        log.error(`dsh-sync-remote: the settings status read failed: ${reason}`)
-        return json({ error: 'the status read failed; see the DSH log' }, 500)
-      }
-    },
+  route(registry, STATUS_PATH, ['GET'], () => guard(log, 'the settings status read failed', 'the status read failed', async () => json(await source.status())))
+
+  route(registry, ENROLL_MINT_PATH, ['POST'], () => guard(log, 'minting an enrollment link failed', 'minting an enrollment link failed', async () => {
+    const minted = await source.mintEnrollment()
+    if ('ok' in minted) return json({ error: minted.reason }, 409)
+    // The QR is rendered here so the page needs no QR library of its own.
+    return json({ url: minted.url, qr: qrDataUrl(minted.url), expiresAt: minted.expiresAt })
+  }))
+
+  route(registry, PASSKEY_REMOVE_PATH, ['POST'], async (request) => {
+    let id: unknown
+    try {
+      const body: unknown = await request.json()
+      id = typeof body === 'object' && body !== null ? (body as { id?: unknown }).id : undefined
+    } catch {
+      return json({ error: 'the request body is not valid JSON' }, 400)
+    }
+    if (typeof id !== 'string' || id.trim() === '') {
+      return json({ error: 'the request needs a string "id"' }, 400)
+    }
+    const passkeyId = id
+    return guard(log, 'removing a passkey failed', 'the removal failed', async () => {
+      const result = await source.removePasskey(passkeyId)
+      return result.ok ? json({ ok: true }) : json({ error: result.reason }, 400)
+    })
   })
 
-  registry.register({
-    path: ENROLL_MINT_PATH,
-    methods: ['POST'],
-    requestBody: 'buffered',
-    fetch: async () => {
-      try {
-        const minted = await source.mintEnrollment()
-        if ('ok' in minted) return json({ error: minted.reason }, 409)
-        // The QR is rendered here so the page needs no QR library of its own.
-        return json({ url: minted.url, qr: qrDataUrl(minted.url), expiresAt: minted.expiresAt })
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        log.error(`dsh-sync-remote: minting an enrollment link failed: ${reason}`)
-        return json({ error: 'minting an enrollment link failed; see the DSH log' }, 500)
-      }
-    },
+  route(registry, TRUST_FORGET_PATH, ['POST'], () => guard(log, 'forgetting the pinned host key failed', 'forgetting the pinned host key failed', async () => {
+    const result = await source.forgetHostKey()
+    return result.ok ? json({ ok: true }) : json({ error: result.reason }, 409)
+  }))
+
+  route(registry, TUNNEL_RETRY_PATH, ['POST'], () => guard(log, 'retrying the tunnel failed', 'the retry failed', async () => {
+    const result = await source.retryTunnel()
+    // 409, not 500: "you may not retry this" is a state the page renders.
+    return result.ok ? json({ ok: true }) : json({ error: result.reason }, 409)
+  }))
+
+  route(registry, TUNNEL_TEST_PATH, ['POST'], async (request) => {
+    let body: unknown
+    try {
+      body = await request.json()
+    } catch {
+      return json({ error: 'the request body is not valid JSON' }, 400)
+    }
+    const parsed = parseTunnelTestPatch(body)
+    if ('error' in parsed) return json({ error: parsed.error }, 400)
+    return guard(log, 'the connection test failed unexpectedly', 'the connection test failed', async () => {
+      const result = await source.testTunnel(parsed.patch)
+      // A failed test is a state the page renders; stage and code let it keep
+      // the wording local and the raw text as evidence.
+      return result.ok ? json(result) : json({ error: result.reason, stage: result.stage, code: result.code, evidence: result.evidence }, 409)
+    })
   })
 
-  registry.register({
-    path: PASSKEY_REMOVE_PATH,
-    methods: ['POST'],
-    requestBody: 'buffered',
-    fetch: async (request) => {
-      let id: unknown
-      try {
-        const body: unknown = await request.json()
-        id = typeof body === 'object' && body !== null ? (body as { id?: unknown }).id : undefined
-      } catch {
-        return json({ error: 'the request body is not valid JSON' }, 400)
-      }
-      if (typeof id !== 'string' || id.trim() === '') {
-        return json({ error: 'the request needs a string "id"' }, 400)
-      }
-      try {
-        const result = await source.removePasskey(id)
-        return result.ok ? json({ ok: true }) : json({ error: result.reason }, 400)
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        log.error(`dsh-sync-remote: removing a passkey failed: ${reason}`)
-        return json({ error: 'the removal failed; see the DSH log' }, 500)
-      }
-    },
-  })
-
-  registry.register({
-    path: TRUST_FORGET_PATH,
-    methods: ['POST'],
-    requestBody: 'buffered',
-    fetch: async () => {
-      try {
-        const result = await source.forgetHostKey()
-        return result.ok ? json({ ok: true }) : json({ error: result.reason }, 409)
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        log.error(`dsh-sync-remote: forgetting the pinned host key failed: ${reason}`)
-        return json({ error: 'forgetting the pinned host key failed; see the DSH log' }, 500)
-      }
-    },
-  })
-
-  registry.register({
-    path: TUNNEL_RETRY_PATH,
-    methods: ['POST'],
-    requestBody: 'buffered',
-    fetch: async () => {
-      try {
-        const result = await source.retryTunnel()
-        // 409, not 500: "you may not retry this" is a state the page renders, not a
-        // failure it has to interpret.
-        return result.ok ? json({ ok: true }) : json({ error: result.reason }, 409)
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        log.error(`dsh-sync-remote: retrying the tunnel failed: ${reason}`)
-        return json({ error: 'the retry failed; see the DSH log' }, 500)
-      }
-    },
-  })
-
-  registry.register({
-    path: TUNNEL_TEST_PATH,
-    methods: ['POST'],
-    requestBody: 'buffered',
-    fetch: async (request) => {
-      let body: unknown
-      try {
-        body = await request.json()
-      } catch {
-        return json({ error: 'the request body is not valid JSON' }, 400)
-      }
-      const parsed = parseTunnelTestPatch(body)
-      if ('error' in parsed) return json({ error: parsed.error }, 400)
-      try {
-        const result = await source.testTunnel(parsed.patch)
-        // A failed test is a state the page renders ("these values do not work"),
-        // never a server error. The stage and code travel with the reason so the page
-        // can say it in the operator's own language and keep the raw text as evidence.
-        return result.ok ? json(result) : json({ error: result.reason, stage: result.stage, code: result.code, evidence: result.evidence }, 409)
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        log.error(`dsh-sync-remote: the connection test failed unexpectedly: ${reason}`)
-        return json({ error: 'the connection test failed; see the DSH log' }, 500)
-      }
-    },
-  })
-
-  registry.register({
-    path: TUNNEL_RELEASE_PATH,
-    methods: ['POST'],
-    requestBody: 'buffered',
-    fetch: async () => {
-      try {
-        const result = await source.releaseStaleForward()
-        return result.ok ? json({ ok: true, detail: result.detail }) : json({ error: result.reason }, 409)
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        log.error(`dsh-sync-remote: releasing the VPS-side listener failed: ${reason}`)
-        return json({ error: 'releasing the VPS-side listener failed; see the DSH log' }, 500)
-      }
-    },
-  })
+  route(registry, TUNNEL_RELEASE_PATH, ['POST'], () => guard(log, 'releasing the VPS-side listener failed', 'releasing the VPS-side listener failed', async () => {
+    const result = await source.releaseStaleForward()
+    return result.ok ? json({ ok: true, detail: result.detail }) : json({ error: result.reason }, 409)
+  }))
 }

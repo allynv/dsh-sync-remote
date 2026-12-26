@@ -99,6 +99,16 @@ function hostOf(url: string): string | null {
 }
 
 /**
+ * @param trusted - authorities `--trusted-host` declared.
+ * @param host - the authority being checked.
+ * @returns whether the list names that authority, ignoring case.
+ */
+function isTrustedHost(trusted: readonly string[], host: string): boolean {
+  const wanted = host.toLowerCase()
+  return trusted.some(entry => entry.toLowerCase() === wanted)
+}
+
+/**
  * One path-addressed settings edit.
  */
 interface PathOp {
@@ -137,7 +147,6 @@ interface PasskeyView {
   createdAt: number
   lastUsedAt: number | null
   deviceType: string | null
-  backedUp: boolean | null
 }
 
 /**
@@ -160,7 +169,7 @@ interface Status {
     passphraseSet: boolean
     sshEquivalent: string | null
   }
-  enrollment: { enrolled: boolean, pending: boolean, expiresAt: number | null }
+  enrollment: { enrolled: boolean, pending: boolean }
   passkeys: PasskeyView[]
   runtime: {
     gateway: 'listening' | 'off'
@@ -169,11 +178,6 @@ interface Status {
       /** Why it is not up; see `TunnelFailureKind` on the Host half. */
       kind: string | null
       attempts: number
-      channels: number
-      remote: string | null
-      hostKey: string | null
-      /** Whether this deployment has ever been up: it decides what "failing" means. */
-      everListening: boolean
       nextRetryAt: number | null
       /** Non-null once repeated failures have never once succeeded. */
       suspected: 'configuration' | null
@@ -181,7 +185,7 @@ interface Status {
     } | null
     fence: { authority: string, status: number, ok: boolean } | null
     /** What `dsh web` was launched with, when the Host can report it. */
-    launch: { trustedHosts: string[], publicUrl: string | null } | null
+    launch: { trustedHosts: string[] } | null
   }
 }
 
@@ -233,9 +237,7 @@ interface FieldDef {
   path: string
   kind: 'text' | 'number' | 'secret' | 'masked' | 'tristate'
   zh: string
-  en: string
   hint?: string
-  placeholder?: string
   min?: number
   max?: number
   required?: boolean
@@ -246,7 +248,6 @@ interface FieldDef {
  */
 interface GroupDef {
   zh: string
-  en: string
   fields: FieldDef[]
 }
 
@@ -393,7 +394,6 @@ window.__ModuleLoader__.load({
       testFailPublicUnreachable: '从这台机器访问不到公网地址：检查域名解析、证书，以及本机到公网的网络。',
       testFailPublicWrong: '公网地址回了别的东西：这个域名没有指向本部署（Nginx 指到了别的服务，或 CDN 缓存了旧内容）。',
       testFailPublicNoAnswer: '公网地址在超时时间内没有应答：检查 Nginx、防火墙与网络。',
-      testFailUnknown: '测试失败：',
       testNeedsSave: '隧道设置改了：先测试连接，成功了才会保存。',
       retriesStopped: '不会自动重试：修好之后保存，或点「立即重试」；若提示主机密钥不符，请点「重新信任」。',
       untested: 'untested（配置未验证）',
@@ -411,8 +411,6 @@ window.__ModuleLoader__.load({
       releasing: '释放中…',
       releaseDone: '已释放：',
       releaseFailed: '没能释放：',
-      groupBasic: '基本',
-      groupTunnel: 'SSH 反向隧道',
       infoTitle: '固定值（不可修改）',
       infoBind: '网关监听地址',
       infoWeb: '本机 DSH',
@@ -438,7 +436,6 @@ window.__ModuleLoader__.load({
       mintAgain: '重新生成',
       minting: '生成中…',
       minted: '已生成一次性链接：只能用一次，扫码完成注册后立即失效。',
-      mintedExpires: '失效时间',
       remaining: '剩余 {n} 分钟',
       expiredNow: '这个链接已经过期或被用掉了，点「重新生成」拿一个新的。',
       mintReplace: '生成新链接会作废上一个（包括控制台和 enroll-url.txt 里的那个）。链接只能用一次，10 分钟内有效。',
@@ -463,7 +460,6 @@ window.__ModuleLoader__.load({
       on: '启用',
       offValue: '关闭',
       secretSet: '已设置（留空=不修改）',
-      secretUnset: '未设置',
       reveal: '显示',
       conceal: '隐藏',
       errNumber: '需要一个整数',
@@ -539,7 +535,6 @@ window.__ModuleLoader__.load({
       testFailPublicUnreachable: 'This machine cannot reach its own public address: check DNS, the certificate, and outbound network access.',
       testFailPublicWrong: 'The public address answered with something else: the domain does not lead to this deployment (Nginx points elsewhere, or a CDN cached the old site).',
       testFailPublicNoAnswer: 'The public address did not answer within the timeout: check Nginx, the firewall, and the network.',
-      testFailUnknown: 'The test failed: ',
       testNeedsSave: 'The tunnel settings changed: they are tested first, and only saved when the test passes.',
       retriesStopped: 'It will not retry on its own: fix it and save, or press Retry now; if the host key does not match, press Trust again.',
       untested: 'untested (configuration not verified)',
@@ -557,8 +552,6 @@ window.__ModuleLoader__.load({
       releasing: 'Releasing\u2026',
       releaseDone: 'Released: ',
       releaseFailed: 'Could not release it: ',
-      groupBasic: 'Basics',
-      groupTunnel: 'SSH reverse tunnel',
       infoTitle: 'Fixed values (not editable)',
       infoBind: 'Gateway listener',
       infoWeb: 'Local DSH',
@@ -584,7 +577,6 @@ window.__ModuleLoader__.load({
       mintAgain: 'Mint a new one',
       minting: 'Minting…',
       minted: 'One-time link minted: it works for a single registration, then it is dead.',
-      mintedExpires: 'expires',
       remaining: 'expires in {n} min',
       expiredNow: 'That link expired or was used. Mint a new one.',
       mintReplace: 'Minting a new link retires the previous one, including the copy in the console and in enroll-url.txt. A link works once, for ten minutes.',
@@ -609,7 +601,6 @@ window.__ModuleLoader__.load({
       on: 'on',
       offValue: 'off',
       secretSet: 'set (leave empty to keep)',
-      secretUnset: 'not set',
       reveal: 'show',
       conceal: 'hide',
       errNumber: 'needs a whole number',
@@ -626,25 +617,23 @@ window.__ModuleLoader__.load({
     const GROUPS: GroupDef[] = [
       {
         zh: '基本',
-        en: 'Basics',
         fields: [
-          { path: 'publicOrigin', kind: 'text', required: true, zh: '公网地址', en: 'Public origin', hint: '必填：浏览器访问的 origin，例如 https://dsh.example.com；须与上方 DSH「访问地址」的域名一致', placeholder: 'https://dsh.example.com' },
-          { path: 'serverPort', kind: 'number', min: 1, max: 65535, required: true, zh: '服务端端口（VPS 穿透监听）', en: 'Server port (VPS tunnel listener)', hint: '必填：VPS 上以 127.0.0.1:<这个端口> 监听转发，Nginx 反代到这里；本机网关也用同一个端口（所以 ssh -R 两端一致）', placeholder: '3090' },
-          { path: 'clientPort', kind: 'number', min: 1, max: 65535, required: true, zh: '客户端端口（本机 dsh web）', en: 'Client port (local dsh web)', hint: '必填：本机 dsh web 的端口（始终按 127.0.0.1 连接），例如 3080', placeholder: '3080' },
-          { path: 'sessionTtlHours', kind: 'number', min: 1, max: 8760, required: true, zh: '会话有效期（小时）', en: 'Session lifetime (hours)', hint: '必填：网关会话 Cookie 的有效期，例如 720（30 天）', placeholder: '720' },
+          { path: 'publicOrigin', kind: 'text', required: true, zh: '公网地址', hint: '必填：浏览器访问的 origin，例如 https://dsh.example.com；须与上方 DSH「访问地址」的域名一致' },
+          { path: 'serverPort', kind: 'number', min: 1, max: 65535, required: true, zh: '服务端端口（VPS 穿透监听）', hint: '必填：VPS 上以 127.0.0.1:<这个端口> 监听转发，Nginx 反代到这里；本机网关也用同一个端口（所以 ssh -R 两端一致）' },
+          { path: 'clientPort', kind: 'number', min: 1, max: 65535, required: true, zh: '客户端端口（本机 dsh web）', hint: '必填：本机 dsh web 的端口（始终按 127.0.0.1 连接），例如 3080' },
+          { path: 'sessionTtlHours', kind: 'number', min: 1, max: 8760, required: true, zh: '会话有效期（小时）', hint: '必填：网关会话 Cookie 的有效期，例如 720（30 天）' },
         ],
       },
       {
         zh: 'SSH 反向隧道',
-        en: 'SSH reverse tunnel',
         fields: [
-          { path: 'tunnel.enabled', kind: 'tristate', zh: '启用隧道', en: 'Tunnel', hint: '自动 = 下面三项齐备就启用' },
-          { path: 'tunnel.host', kind: 'masked', required: true, zh: 'VPS 地址', en: 'VPS host', placeholder: '203.0.113.10', hint: '必填：SSH 目标（IP 或域名）。默认遮蔽显示，点右边的眼睛可切换' },
-          { path: 'tunnel.port', kind: 'number', min: 1, max: 65535, required: true, zh: 'VPS 的 SSH 端口', en: 'VPS SSH port', hint: '必填：一般就是 22（你的 ssh 命令里省略的 -p）；不是上面那个穿透监听端口', placeholder: '22' },
-          { path: 'tunnel.user', kind: 'text', required: true, zh: 'SSH 用户', en: 'SSH user', placeholder: 'root' },
-          { path: 'tunnel.privateKeyFile', kind: 'text', required: true, zh: '私钥绝对路径', en: 'Private key (absolute path)', placeholder: 'C:\\Users\\me\\.ssh\\id_ed25519' },
-          { path: 'tunnel.passphrase', kind: 'secret', zh: '私钥口令', en: 'Key passphrase' },
-          { path: 'tunnel.releaseStaleForward', kind: 'tristate', zh: '释放 VPS 端口', en: 'Release the VPS port', hint: '开启后：连续三次「VPS 拒绝监听」时，插件会用同一个 SSH 用户在 VPS 上执行 `ss -ltnp` 并在确认占用者是 sshd 后 `kill <pid>`。这是本插件唯一会在 VPS 上动手的能力，默认关闭。' },
+          { path: 'tunnel.enabled', kind: 'tristate', zh: '启用隧道', hint: '自动 = 下面三项齐备就启用' },
+          { path: 'tunnel.host', kind: 'masked', required: true, zh: 'VPS 地址', hint: '必填：SSH 目标（IP 或域名）。默认遮蔽显示，点右边的眼睛可切换' },
+          { path: 'tunnel.port', kind: 'number', min: 1, max: 65535, required: true, zh: 'VPS 的 SSH 端口', hint: '必填：一般就是 22（你的 ssh 命令里省略的 -p）；不是上面那个穿透监听端口' },
+          { path: 'tunnel.user', kind: 'text', required: true, zh: 'SSH 用户' },
+          { path: 'tunnel.privateKeyFile', kind: 'text', required: true, zh: '私钥绝对路径' },
+          { path: 'tunnel.passphrase', kind: 'secret', zh: '私钥口令' },
+          { path: 'tunnel.releaseStaleForward', kind: 'tristate', zh: '释放 VPS 端口', hint: '开启后：连续三次「VPS 拒绝监听」时，插件会用同一个 SSH 用户在 VPS 上执行 `ss -ltnp` 并在确认占用者是 sshd 后 `kill <pid>`。这是本插件唯一会在 VPS 上动手的能力，默认关闭。' },
         ],
       },
     ]
@@ -721,7 +710,7 @@ window.__ModuleLoader__.load({
 
     /** Insert the stylesheet however this runtime offers; return its disposer. */
     function insertStyles(): () => void {
-      if (typeof styles !== 'undefined' && styles !== undefined && typeof styles.insert === 'function') {
+      if (typeof styles !== 'undefined' && typeof styles.insert === 'function') {
         return styles.insert(CSS)
       }
       const element = document.createElement('style')
@@ -845,6 +834,11 @@ window.__ModuleLoader__.load({
           return () => { clearInterval(timer) }
         }, [minted])
 
+        /** @returns one failure's message, whatever was thrown. */
+        const messageOf = function (error: unknown): string {
+          return error instanceof Error ? error.message : String(error)
+        }
+
         const refresh = function (): Promise<void> {
           return fetch(STATUS_PATH, { headers: { accept: 'application/json' }, cache: 'no-store' })
             .then((response) => {
@@ -852,27 +846,51 @@ window.__ModuleLoader__.load({
               return response.json() as Promise<Status>
             })
             .then((body) => { setStatus(body); setLoadError(null) })
-            .catch((error: unknown) => { setLoadError(error instanceof Error ? error.message : String(error)) })
+            .catch((error: unknown) => { setLoadError(messageOf(error)) })
         }
 
         /**
-         * @param why - message to show while the request is in flight.
+         * Run one POST, JSON-parse its answer, then show the success message and
+         * refresh. A non-OK answer throws with the Host's reason, or the status.
+         * @param path - the Host route.
+         * @param body - JSON body, or undefined for a body-less POST.
+         * @param accepted - receives a successful payload; may throw to reject it.
+         * @param failedLead - optional prefix for the failure message.
          */
-        const mint = function (why: string | null): void {
+        const postAction = function (path: string, body: unknown, accepted: (payload: Record<string, unknown>, status: number) => void, failedLead = ''): void {
           setBusy(true)
-          setMessage(why)
-          fetch(MINT_PATH, { method: 'POST' })
+          fetch(path, body === undefined ? { method: 'POST' } : {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          })
             .then(async (response) => {
-              const payload = (await response.json().catch(() => null)) as { url?: string, qr?: string, expiresAt?: number, error?: unknown } | null
-              if (!response.ok || payload === null || payload.url === undefined || payload.qr === undefined) {
-                throw new Error(payload && payload.error ? String(payload.error) : 'HTTP ' + String(response.status))
-              }
-              setMinted({ url: payload.url, qr: payload.qr, expiresAt: payload.expiresAt ?? 0 })
-              setMessage(t('minted'))
+              const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null
+              if (!response.ok) throw new Error(payload && payload.error ? String(payload.error) : 'HTTP ' + String(response.status))
+              accepted(payload ?? {}, response.status)
               return refresh()
             })
-            .catch((error: unknown) => { setMessage(error instanceof Error ? error.message : String(error)) })
+            .catch((error: unknown) => { setMessage(failedLead === '' ? messageOf(error) : failedLead + ' ' + messageOf(error)) })
             .then(() => { setBusy(false) })
+        }
+
+        /**
+         * Mint a one-time enrollment link. The Host answers a failure with JSON
+         * too, and a success without a URL/QR is treated as a failure.
+         */
+        const mint = function (): void {
+          setMessage(null)
+          postAction(MINT_PATH, undefined, (payload, status) => {
+            if (payload.url === undefined || payload.qr === undefined) {
+              throw new Error(payload.error ? String(payload.error) : 'HTTP ' + String(status))
+            }
+            setMinted({
+              url: payload.url as string,
+              qr: payload.qr as string,
+              expiresAt: typeof payload.expiresAt === 'number' ? payload.expiresAt : 0,
+            })
+            setMessage(t('minted'))
+          })
         }
 
         React.useEffect(() => {
@@ -904,8 +922,13 @@ window.__ModuleLoader__.load({
           // but only when no link is already pending: the first run mints one at
           // startup and prints it, and merely opening this section must not retire
           // the link the operator is halfway through using.
-          if (!status.enrollment.enrolled && !status.enrollment.pending && status.runtime.gateway === 'listening') mint(null)
+          if (!status.enrollment.enrolled && !status.enrollment.pending && status.runtime.gateway === 'listening') mint()
         }, [status, autoMinted])
+
+        const loopback = isLoopbackPage()
+        const publishedHost = status !== null && typeof status.effective.publicOrigin === 'string'
+          ? hostOf(status.effective.publicOrigin)
+          : null
 
         /**
          * @param path - dotted form path.
@@ -926,6 +949,15 @@ window.__ModuleLoader__.load({
         const isOwn = function (path: string): boolean {
           const own = readPath(snapshot.user, path)
           return own !== undefined && own !== null
+        }
+
+        /**
+         * @param path - dotted form path.
+         * @returns whether the row carries this value, including a secret the
+         *   browser never receives (the provenance layer is the only witness).
+         */
+        const isOverridden = function (path: string): boolean {
+          return isOwn(path) || (status !== null && status.sources[path] === 'patch')
         }
 
         /**
@@ -1050,7 +1082,7 @@ window.__ModuleLoader__.load({
             .catch((error: unknown) => {
               // The request itself failed (the Host route is gone, or the page lost the
               // connection): that is not one of the stages, so it keeps its wording.
-              setMessage(t('testFailed') + ' ' + (error instanceof Error ? error.message : String(error)))
+              setMessage(t('testFailed') + ' ' + messageOf(error))
               return false
             })
         }
@@ -1098,14 +1130,14 @@ window.__ModuleLoader__.load({
          * so that condition was false everywhere and disabled every input on every
          * page, the loopback one included.
          */
-        const writable = snapshot.writable && snapshot.status === 'ready' && isLoopbackPage()
+        const writable = snapshot.writable && snapshot.status === 'ready' && loopback
 
         /** @returns the one reason this form is not editable, or null when it is. */
         const lockedReason = function (): string | null {
           if (writable) return null
           if (snapshot.status === 'unavailable') return t('unavailable')
           if (!snapshot.writable) return t('notWritable')
-          if (!isLoopbackPage()) return t('readOnly')
+          if (!loopback) return t('readOnly')
           return snapshot.revision === undefined ? t('loadingRow') : t('badValue')
         }
 
@@ -1143,10 +1175,9 @@ window.__ModuleLoader__.load({
          * @param live - the live status payload.
          * @returns the localized explanation.
          */
-        const blockedExplanation = function (live: Status): string {
+        const blockedExplanation = function (live: Status, published: string | null): string {
           const fence = live.runtime.fence
           if (fence === null) return t('blockedUnknown')
-          const published = typeof live.effective.publicOrigin === 'string' ? hostOf(live.effective.publicOrigin) : null
           const authority = published ?? fence.authority
           if (fence.status !== 403) return t('blockedNoAnswer').replace('{status}', String(fence.status))
           // The launch facts arrive with a Host half that knows about them; a page
@@ -1156,10 +1187,19 @@ window.__ModuleLoader__.load({
           if (launch === null || launch === undefined) return t('blockedNoFacts')
           const trusted = launch.trustedHosts
           if (trusted.length === 0) return t('blockedNoFlag').replace('{host}', authority)
-          if (trusted.some(entry => entry.toLowerCase() === authority.toLowerCase())) {
+          if (isTrustedHost(trusted, authority)) {
             return t('blockedDespiteTrust').replace('{host}', authority)
           }
           return t('blockedWrongHost').replace('{host}', authority).replace('{trusted}', trusted.join(', '))
+        }
+
+        /** @returns the validation message for one field, or null. */
+        const problemOf = function (field: FieldDef): string | null {
+          if (Object.prototype.hasOwnProperty.call(draft, field.path)) return validate(field, draft[field.path], t)
+          // A required field that was never touched still has to be checked: an
+          // empty box with no value anywhere is exactly the state that leaves the
+          // deployment unconfigured.
+          return field.required === true && valueOf(field.path) === '' ? t('errRequired') : null
         }
 
         /** @returns validation problems keyed by field path. */
@@ -1167,13 +1207,7 @@ window.__ModuleLoader__.load({
           const found: Record<string, string> = {}
           for (const group of GROUPS) {
             for (const field of group.fields) {
-              const touched = Object.prototype.hasOwnProperty.call(draft, field.path)
-              // A required field that was never touched still has to be checked:
-              // an empty box with no value anywhere is exactly the state that
-              // leaves the deployment unconfigured, and it used to show no error
-              // at all until the operator typed in it.
-              if (!touched && !(field.required === true && valueOf(field.path) === '')) continue
-              const problem = validate(field, touched ? draft[field.path] : '', t)
+              const problem = problemOf(field)
               if (problem !== null) found[field.path] = problem
             }
           }
@@ -1241,7 +1275,7 @@ window.__ModuleLoader__.load({
           setMessage(null)
           if (!needed) {
             void applyOps(ops)
-              .catch((error: unknown) => { setMessage(error instanceof Error ? error.message : String(error)) })
+              .catch((error: unknown) => { setMessage(messageOf(error)) })
               .then(() => { setBusy(false) })
             return
           }
@@ -1258,7 +1292,7 @@ window.__ModuleLoader__.load({
             delete next[path]
             return next
           })
-          if (!isOwn(path)) return
+          if (!isOverridden(path)) return
           const ops: PathOp[] = [{ op: 'unset', path: path.split('.') }]
           /** @returns the clearing write and its refresh. */
           const applyReset = (): Promise<void> =>
@@ -1269,7 +1303,7 @@ window.__ModuleLoader__.load({
           // be told "this row has none" out loud, so the candidate carries `null`.
           if (path !== 'tunnel.passphrase' || !tunnelWillBeEnabled()) {
             void applyReset()
-              .catch((error: unknown) => { setMessage(error instanceof Error ? error.message : String(error)) })
+              .catch((error: unknown) => { setMessage(messageOf(error)) })
               .then(() => { setBusy(false) })
             return
           }
@@ -1283,33 +1317,11 @@ window.__ModuleLoader__.load({
         const removePasskey = function (id: string): void {
           if (pendingRemove !== id) { setPendingRemove(id); return }
           setPendingRemove(null)
-          setBusy(true)
-          fetch(REMOVE_PATH, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ id }),
-          })
-            .then(async (response) => {
-              const payload = (await response.json().catch(() => null)) as { error?: unknown } | null
-              if (!response.ok) throw new Error(payload && payload.error ? String(payload.error) : 'HTTP ' + String(response.status))
-              setMessage(t('removed'))
-              return refresh()
-            })
-            .catch((error: unknown) => { setMessage(error instanceof Error ? error.message : String(error)) })
-            .then(() => { setBusy(false) })
+          postAction(REMOVE_PATH, { id }, () => { setMessage(t('removed')) })
         }
 
         const forgetHostKey = function (): void {
-          setBusy(true)
-          fetch(FORGET_PATH, { method: 'POST' })
-            .then(async (response) => {
-              const payload = (await response.json().catch(() => null)) as { error?: unknown } | null
-              if (!response.ok) throw new Error(payload && payload.error ? String(payload.error) : 'HTTP ' + String(response.status))
-              setMessage(t('forgetDone'))
-              return refresh()
-            })
-            .catch((error: unknown) => { setMessage(error instanceof Error ? error.message : String(error)) })
-            .then(() => { setBusy(false) })
+          postAction(FORGET_PATH, undefined, () => { setMessage(t('forgetDone')) })
         }
 
         /**
@@ -1320,17 +1332,8 @@ window.__ModuleLoader__.load({
          * (the fence still says no) is shown as the reason rather than as a failure.
          */
         const retryTunnel = function (): void {
-          setBusy(true)
           setMessage(t('retrying'))
-          fetch(RETRY_PATH, { method: 'POST' })
-            .then(async (response) => {
-              const payload = (await response.json().catch(() => null)) as { error?: unknown } | null
-              if (!response.ok) throw new Error(payload && payload.error ? String(payload.error) : 'HTTP ' + String(response.status))
-              setMessage(t('retryStarted'))
-              return refresh()
-            })
-            .catch((error: unknown) => { setMessage(t('retryFailed') + ' ' + (error instanceof Error ? error.message : String(error))) })
-            .then(() => { setBusy(false) })
+          postAction(RETRY_PATH, undefined, () => { setMessage(t('retryStarted')) }, t('retryFailed'))
         }
 
         /**
@@ -1342,17 +1345,10 @@ window.__ModuleLoader__.load({
          * the plugin is allowed to do.
          */
         const releasePort = function (): void {
-          setBusy(true)
           setMessage(t('releasing'))
-          fetch(RELEASE_PATH, { method: 'POST' })
-            .then(async (response) => {
-              const payload = (await response.json().catch(() => null)) as { error?: unknown, detail?: unknown } | null
-              if (!response.ok) throw new Error(payload && payload.error ? String(payload.error) : 'HTTP ' + String(response.status))
-              setMessage(t('releaseDone') + (payload && payload.detail ? String(payload.detail) : ''))
-              return refresh()
-            })
-            .catch((error: unknown) => { setMessage(t('releaseFailed') + ' ' + (error instanceof Error ? error.message : String(error))) })
-            .then(() => { setBusy(false) })
+          postAction(RELEASE_PATH, undefined, (payload) => {
+            setMessage(t('releaseDone') + (payload.detail ? String(payload.detail) : ''))
+          }, t('releaseFailed'))
         }
 
         /** @param url - the enrollment link to copy. */
@@ -1368,13 +1364,11 @@ window.__ModuleLoader__.load({
         const renderField = function (field: FieldDef): ReactElement {
           const text = valueOf(field.path)
           const own = isOwn(field.path)
-          const invalid = Object.prototype.hasOwnProperty.call(draft, field.path)
-            ? validate(field, draft[field.path], t)
-            : field.required === true && text === '' ? t('errRequired') : null
+          const invalid = problemOf(field)
           const source = status === null ? undefined : status.sources[field.path]
           // A secret never rides back to the browser, so the row's own copy of it
           // cannot make `own` true; the provenance layer is what knows it is set.
-          const overridden = own || source === 'patch'
+          const overridden = isOverridden(field.path)
           const badge = overridden
             ? t('sourcePatch')
             : source === 'default' ? t('sourceDefault') : t('sourceUnset')
@@ -1384,6 +1378,17 @@ window.__ModuleLoader__.load({
           const change = (event: { target: { value: string } }): void => {
             const next = event.target.value
             setDraft((current) => ({ ...current, [field.path]: next }))
+          }
+          const inputProps = {
+            className: 'sr-input',
+            value: text,
+            placeholder: hint === undefined || hint === t('secretSet') ? '' : hint,
+            onChange: change,
+            disabled: !writable,
+            spellCheck: false,
+            autoComplete: 'off',
+            'aria-invalid': invalid !== null,
+            'aria-label': field.zh,
           }
           let control: ReactElement
           if (field.kind === 'tristate') {
@@ -1402,17 +1407,9 @@ window.__ModuleLoader__.load({
             const shown = revealed[field.path] === true
             control = h('div', { className: 'sr-masked' }, [
               h('input', {
+                ...inputProps,
                 key: 'input',
-                className: 'sr-input',
                 type: shown ? 'text' : 'password',
-                value: text,
-                placeholder: hint === undefined || hint === t('secretSet') ? '' : hint,
-                onChange: change,
-                disabled: !writable,
-                spellCheck: false,
-                autoComplete: 'off',
-                'aria-invalid': invalid !== null,
-                'aria-label': field.zh,
               }),
               h('button', {
                 key: 'eye',
@@ -1426,18 +1423,10 @@ window.__ModuleLoader__.load({
             ])
           } else {
             control = h('input', {
-              className: 'sr-input',
+              ...inputProps,
               type: field.kind === 'secret' ? 'password' : field.kind === 'number' ? 'number' : 'text',
-              value: text,
               min: field.min,
               max: field.max,
-              placeholder: hint === undefined || hint === t('secretSet') ? '' : hint,
-              onChange: change,
-              disabled: !writable,
-              spellCheck: false,
-              autoComplete: 'off',
-              'aria-invalid': invalid !== null,
-              'aria-label': field.zh,
             })
           }
           return h('div', { className: 'sr-row', key: field.path }, [
@@ -1487,10 +1476,9 @@ window.__ModuleLoader__.load({
           // from "you passed none", and both are different from a fence that refuses
           // an authority its own launch arguments declare as trusted.
           const fence = status.runtime.fence
-          const published = typeof status.effective.publicOrigin === 'string' ? hostOf(status.effective.publicOrigin) : null
           const trusted = status.runtime.launch?.trustedHosts ?? null
-          const wrongHost = !fence.ok && trusted !== null && trusted.length > 0 && published !== null
-            && !trusted.some(entry => entry.toLowerCase() === published.toLowerCase())
+          const wrongHost = !fence.ok && trusted !== null && trusted.length > 0 && publishedHost !== null
+            && !isTrustedHost(trusted, publishedHost)
           facts.push(h('div', { className: 'sr-fact', key: 'fc' }, [
             h('span', { className: 'sr-dot' + (fence.ok ? ' ok' : ' bad') }),
             h('span', null, t('fence') + ': ' + (fence.ok ? t('fenceOk') : wrongHost ? t('fenceBadOtherHost') : t('fenceBad'))),
@@ -1515,11 +1503,8 @@ window.__ModuleLoader__.load({
         // Only for a page that is NOT the operator's own machine: reaching this page
         // on 127.0.0.1 while publishing a public domain is the normal way to edit it,
         // not a misconfiguration.
-        const publishedHost = status !== null && typeof status.effective.publicOrigin === 'string'
-          ? hostOf(status.effective.publicOrigin)
-          : null
         const pageHost = (window as { location?: { host?: string } }).location?.host ?? null
-        if (!isLoopbackPage() && publishedHost !== null && pageHost !== null && pageHost !== publishedHost) {
+        if (!loopback && publishedHost !== null && pageHost !== null && pageHost !== publishedHost) {
           banners.push(h('div', { className: 'sr-banner warn', key: 'host' },
             t('hostMismatch').replace('{here}', pageHost).replace('{published}', publishedHost)))
         }
@@ -1537,7 +1522,7 @@ window.__ModuleLoader__.load({
             // The explanation comes from the payload, in Chinese: the Host's own
             // sentence for this state is a console line, and pasting it here was the
             // only English on an otherwise localized page.
-            h('div', { className: 'sr-hint' }, blockedExplanation(status)),
+            h('div', { className: 'sr-hint' }, blockedExplanation(status, publishedHost)),
             h('div', { className: 'sr-hint' }, t('tunnelBlockedHint')),
           ]))
         } else if (status !== null && status.runtime.tunnel !== null && status.runtime.tunnel.state === 'untested') {
@@ -1649,7 +1634,7 @@ window.__ModuleLoader__.load({
           enrollmentCard.push(h('div', { className: 'sr-actions', key: 'actions' }, [
             h('button', {
               className: 'sr-btn primary', type: 'button', disabled: busy,
-              onClick: () => { mint(null) },
+              onClick: () => { mint() },
             }, busy ? t('minting') : (minted === null ? t('mint') : t('mintAgain'))),
             minted === null ? null : h('button', { className: 'sr-btn', type: 'button', onClick: () => { copyLink(minted.url) } }, t('copy')),
           ]))

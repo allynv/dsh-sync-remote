@@ -250,7 +250,6 @@ export interface TunnelManagerOptions {
   ensureLocal?: (() => Promise<{ ok: true } | { ok: false; message: string }>) | undefined
   store: StateStore
   log: Logger
-  onStatus?: (() => void) | undefined
 }
 
 /**
@@ -281,6 +280,73 @@ export function fingerprintMatches(configured: string, presented: HostKeyFingerp
 }
 
 /**
+ * The SSH connection fields every session of this plugin shares: the tunnel's
+ * own connection, a probe, and the release-port session.
+ * @param tunnel - resolved tunnel settings.
+ * @param privateKey - the key material.
+ * @returns ssh2 `connect()` options without keepalive or host-key policy.
+ */
+export function sshConnectionOptions(tunnel: ResolvedConfig['tunnel'], privateKey: Buffer): {
+  host: string
+  port: number
+  username: string
+  privateKey: Buffer
+  passphrase: string | undefined
+  readyTimeout: number
+} {
+  return {
+    host: tunnel.host as string,
+    port: tunnel.port,
+    username: tunnel.user as string,
+    privateKey,
+    passphrase: tunnel.passphrase,
+    readyTimeout: tunnel.readyTimeoutMs,
+  }
+}
+
+/**
+ * Pipe one SSH channel to one loopback TCP socket. Either end closing tears
+ * down the other, so neither an idle browser nor a vanished remote leaves a
+ * socket behind.
+ * @param channel - the SSH channel.
+ * @param host - loopback target host.
+ * @param port - loopback target port.
+ * @param hooks - optional notice on a socket error, and cleanup once on close.
+ */
+export function pipeChannel(channel: ClientChannel, host: string, port: number, hooks: { onError?: (error: Error) => void; onClose?: () => void } = {}): void {
+  const socket: Socket = connectTcp({ host, port })
+  let closed = false
+  const finish = (): void => {
+    if (closed) return
+    closed = true
+    hooks.onClose?.()
+    channel.destroy()
+    socket.destroy()
+  }
+  channel.on('error', finish)
+  socket.on('error', (error) => {
+    hooks.onError?.(error)
+    finish()
+  })
+  channel.on('close', finish)
+  socket.on('close', finish)
+  socket.setNoDelay(true)
+  channel.pipe(socket)
+  socket.pipe(channel)
+}
+
+/** One short-lived SSH session used to run the fixed release commands. */
+interface ReleaseSession {
+  run(command: string): Promise<string | null>
+  close(): void
+}
+
+/** What opening that session produced. */
+type ReleaseOpen =
+  | { ok: true; session: ReleaseSession }
+  | { ok: false; reason: string }
+
+/**
  * Own the SSH client, its remote forward, and its retry loop.
  */
 export class TunnelManager {
@@ -290,7 +356,6 @@ export class TunnelManager {
   private readonly local: { host: string; port: number }
   private readonly log: Logger
   private readonly store: StateStore
-  private readonly onStatus: (() => void) | undefined
   private state: TunnelState
   private attempts: number
   private lastError: string | null
@@ -300,15 +365,6 @@ export class TunnelManager {
   private privateKey: Buffer | null
   private timer: NodeJS.Timeout | null
   private stopped: boolean
-  /**
-   * Whether the session being closed has already been failed on purpose.
-   *
-   * The local-listener failure ends the session from inside `forward()`, and the
-   * `close` that follows must not be mistaken for a dropped connection: without
-   * this, the retry loop would dial the VPS again for a fault that only an
-   * operator can clear.
-   */
-  private fatal: boolean
   /**
    * Bumped by every `connect()` and every `stop()`.
    *
@@ -332,7 +388,6 @@ export class TunnelManager {
   private forwardRefusals: number
   /** Whether a stale-listener release is running, so the retry loop cannot pile them up. */
   private releasing: boolean
-  private readonly waiters: { resolve: (state: TunnelState) => void }[]
 
   /**
    * @param options - resolved settings, the state store, and the logger.
@@ -345,7 +400,6 @@ export class TunnelManager {
     this.local = options.local
     this.log = options.log
     this.store = options.store
-    this.onStatus = options.onStatus
     this.state = this.config.enabled ? 'starting' : 'disabled'
     this.attempts = 0
     this.lastError = null
@@ -355,7 +409,6 @@ export class TunnelManager {
     this.privateKey = null
     this.timer = null
     this.stopped = false
-    this.fatal = false
     this.portHinted = false
     this.generation = 0
     this.hostKeyRejected = null
@@ -365,7 +418,6 @@ export class TunnelManager {
     this.nextRetryAt = null
     this.forwardRefusals = 0
     this.releasing = false
-    this.waiters = []
   }
 
   /** @returns a plain snapshot of the tunnel's health for the status endpoint. */
@@ -394,30 +446,6 @@ export class TunnelManager {
     if (this.state === state) return
     this.state = state
     this.since = Date.now()
-    for (const waiter of this.waiters.splice(0)) waiter.resolve(state)
-    this.onStatus?.()
-  }
-
-  /**
-   * Wait for the remote forward to be listening.
-   * @param timeoutMs - how long to wait.
-   * @returns the state observed, never rejects.
-   */
-  waitForListening(timeoutMs: number): Promise<TunnelState> {
-    // `blocked` and `untested` join the terminal states: waiting cannot change
-    // them, only a new plugin load (or a connection test) can, and a caller
-    // parked here would otherwise sit out the whole timeout for an answer
-    // already known.
-    if (this.state === 'listening' || this.state === 'failed' || this.state === 'disabled'
-      || this.state === 'blocked' || this.state === 'untested') {
-      return Promise.resolve(this.state)
-    }
-    return new Promise<TunnelState>((resolve) => {
-      const timer = setTimeout(() => resolve(this.state), timeoutMs)
-      this.waiters.push({
-        resolve: (state) => { clearTimeout(timer); resolve(state) },
-      })
-    })
   }
 
   /**
@@ -449,7 +477,6 @@ export class TunnelManager {
     // permanently stopped while reporting no error at all. The failure kind and its
     // text go too: a fresh attempt must not present the previous attempt's reason.
     this.stopped = false
-    this.fatal = false
     this.attempts = 0
     this.kind = null
     this.announcedKind = null
@@ -483,7 +510,8 @@ export class TunnelManager {
     } catch (error) {
       // ssh2 parses the key synchronously, so a bad key is a throw here rather
       // than an event — including a key whose passphrase is missing or wrong.
-      const message = keyRejectedMessage(this.config.privateKeyFile as string, error)
+      // `connect()` already formatted the fault, so it is not wrapped twice.
+      const message = error instanceof Error ? error.message : String(error)
       this.fail('key', message)
       throw new Error(message)
     }
@@ -556,6 +584,9 @@ export class TunnelManager {
     this.client = client
     // Every callback below belongs to this session and to no other.
     const generation = this.generation += 1
+    // Channel counts belong to this SSH session; a late close from the previous
+    // one must not decrement this counter.
+    this.channels = 0
     this.hostKeyRejected = null
 
     client.on('ready', () => {
@@ -614,14 +645,10 @@ export class TunnelManager {
     client.on('close', () => {
       // A close from a session this manager already retired must change nothing.
       if (generation !== this.generation) return
-      if (this.stopped) return
       this.client = null
-      if (this.fatal) {
-        // The failure was decided in `forward()`: this close is its consequence,
-        // not a dropped connection to reconnect to.
-        this.fatal = false
-        return
-      }
+      // A failure decided in `forward()` or by the host-key check is terminal;
+      // only a session dropped without one is worth reconnecting.
+      if (this.state === 'failed') return
       const fatal = this.hostKeyRejected
       if (fatal !== null) {
         // Two very different deployment mistakes used to share one sentence. A
@@ -644,14 +671,9 @@ export class TunnelManager {
 
     try {
       client.connect({
-        host: this.config.host as string,
-        port: this.config.port,
-        username: this.config.user as string,
-        privateKey: this.privateKey as Buffer,
-        passphrase: this.config.passphrase,
+        ...sshConnectionOptions(this.config, this.privateKey as Buffer),
         keepaliveInterval: this.config.keepaliveIntervalMs,
         keepaliveCountMax: this.config.keepaliveCountMax,
-        readyTimeout: this.config.readyTimeoutMs,
         hostVerifier: (key: Buffer) => this.verifyHostKey(key),
       })
     } catch (error) {
@@ -714,9 +736,6 @@ export class TunnelManager {
         // Terminal on purpose: a port that cannot be bound needs an operator
         // (change the port, or free it), and retrying would only dial the VPS
         // again for a forward that is never requested.
-        this.kind = 'local'
-        this.lastError = ready.message
-        this.fatal = true
         this.fail('local', ready.message)
         this.log.error(`dsh-sync-remote: the local gateway listener did not start, so no remote forward was requested: ${ready.message}`)
         client.end()
@@ -763,28 +782,14 @@ export class TunnelManager {
    * @param channel - the SSH channel ssh2 accepted.
    */
   bridge(channel: ClientChannel): void {
-    const host = this.local.host
-    const port = this.local.port
-    const socket: Socket = connectTcp({ host, port })
+    const generation = this.generation
     this.channels += 1
-    let closed = false
-    const finish = (): void => {
-      if (closed) return
-      closed = true
-      this.channels -= 1
-      channel.destroy()
-      socket.destroy()
-    }
-    channel.on('error', finish)
-    socket.on('error', (error) => {
-      this.log.warn(`dsh-sync-remote: cannot reach the local gateway at ${host}:${String(port)}: ${error.message}`)
-      finish()
+    pipeChannel(channel, this.local.host, this.local.port, {
+      onError: (error) => {
+        this.log.warn(`dsh-sync-remote: cannot reach the local gateway at ${this.local.host}:${String(this.local.port)}: ${error.message}`)
+      },
+      onClose: () => { if (generation === this.generation) this.channels -= 1 },
     })
-    channel.on('close', finish)
-    socket.on('close', finish)
-    socket.setNoDelay(true)
-    channel.pipe(socket)
-    socket.pipe(channel)
   }
 
   /**
@@ -812,6 +817,10 @@ export class TunnelManager {
     if (this.releasing) {
       return { outcome: 'unavailable', detail: 'a release is already running' }
     }
+    const pin = this.store.state.sshHostKey
+    if (pin === null || pin === undefined) {
+      return { outcome: 'unavailable', detail: 'no SSH host key is pinned yet; let the tunnel authenticate once before releasing the VPS-side port' }
+    }
     let privateKey = this.privateKey
     if (privateKey === null) {
       try {
@@ -821,11 +830,12 @@ export class TunnelManager {
       }
     }
     this.releasing = true
-    const session = await this.openReleaseSession(privateKey)
-    if (session === null) {
+    const opened = await this.openReleaseSession(privateKey, pin)
+    if (!opened.ok) {
       this.releasing = false
-      return { outcome: 'unreachable', detail: `cannot open an SSH session to ${this.config.host}:${String(this.config.port)} for this action` }
+      return { outcome: 'unreachable', detail: opened.reason }
     }
+    const session = opened.session
     try {
       const planned = planRelease(await session.run(ssProbeCommand(port)), port)
       if (planned.kind === 'nothing') {
@@ -858,42 +868,52 @@ export class TunnelManager {
   /**
    * Open one short-lived SSH session for a fixed command.
    * @param privateKey - the key this row already loaded, or a fresh read of it.
-   * @returns the session, or null when the connection could not be established.
+   * @param pin - the already-trusted host key; this session never writes a new one.
+   * @returns the session, or why it could not be established.
    */
-  private openReleaseSession(privateKey: Buffer): Promise<{ run(command: string): Promise<string | null>; close(): void } | null> {
+  private openReleaseSession(privateKey: Buffer, pin: string): Promise<ReleaseOpen> {
     return new Promise((resolve) => {
       const client = new Client()
       let settled = false
-      /** @param session - what to resolve with; null means "could not connect". */
-      const finish = (session: { run(command: string): Promise<string | null>; close(): void } | null): void => {
+      let hostKeyProblem: string | null = null
+      /** @param result - the session, or why it could not be opened. */
+      const finish = (result: ReleaseOpen): void => {
         if (settled) return
         settled = true
         clearTimeout(timer)
-        resolve(session)
+        resolve(result)
       }
       const timer = setTimeout(() => {
         client.destroy()
-        finish(null)
+        finish({ ok: false, reason: `the release session to ${String(this.config.host)}:${String(this.config.port)} did not become ready in ${String(this.config.readyTimeoutMs)} ms` })
       }, this.config.readyTimeoutMs)
       client.on('ready', () => {
         finish({
-          run: (command) => this.runOnSession(client, command),
-          close: () => { client.end() },
+          ok: true,
+          session: {
+            run: (command) => this.runOnSession(client, command),
+            close: () => { client.end() },
+          },
         })
       })
-      client.on('error', () => { finish(null) })
-      client.on('close', () => { finish(null) })
+      client.on('error', (error) => {
+        finish({ ok: false, reason: hostKeyProblem ?? `cannot open an SSH session to ${String(this.config.host)}:${String(this.config.port)} for this action: ${error.message}` })
+      })
+      client.on('close', () => {
+        finish({ ok: false, reason: hostKeyProblem ?? `the SSH session to ${String(this.config.host)}:${String(this.config.port)} closed before it was ready` })
+      })
       try {
         client.connect({
-          host: this.config.host as string,
-          port: this.config.port,
-          username: this.config.user as string,
-          privateKey,
-          passphrase: this.config.passphrase,
-          readyTimeout: this.config.readyTimeoutMs,
+          ...sshConnectionOptions(this.config, privateKey),
+          hostVerifier: (key: Buffer) => {
+            const presented = hostKeyFingerprints(key)
+            if (fingerprintMatches(pin, presented)) return true
+            hostKeyProblem = `the server presented host key ${presented.base64}, which does not match the trusted ${pin}; refusing to release the VPS-side port`
+            return false
+          },
         })
-      } catch {
-        finish(null)
+      } catch (error) {
+        finish({ ok: false, reason: `cannot open an SSH session to ${String(this.config.host)}:${String(this.config.port)} for this action: ${error instanceof Error ? error.message : String(error)}` })
       }
     })
   }

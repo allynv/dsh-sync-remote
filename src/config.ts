@@ -330,16 +330,14 @@ function note(sources: Provenance | undefined, path: string, source: FieldSource
 }
 
 /**
- * Read one string setting: the row's own value, then the caller's default. An
- * empty string counts as unset, so clearing a field in the settings form really
- * removes the override.
+ * Read one string setting. An empty string counts as unset, so clearing a field
+ * in the settings form really removes the override.
  * @param row - plain row config.
  * @param path - dotted setting path.
  * @param sources - optional accumulator recording which layer answered.
- * @param fallback - value used when the row names none.
- * @returns the resolved string, or undefined when neither source supplied one.
+ * @returns the resolved string, or undefined when the row names none.
  */
-function text(row: RowConfig, path: string, sources?: Provenance, fallback?: string): string | undefined {
+function text(row: RowConfig, path: string, sources?: Provenance): string | undefined {
   const own = lookup(row, path)
   if (typeof own === 'string' && own.trim() !== '') {
     note(sources, path, 'patch')
@@ -348,8 +346,8 @@ function text(row: RowConfig, path: string, sources?: Provenance, fallback?: str
   if (own !== undefined && own !== null && typeof own !== 'string') {
     throw new ConfigError(`dsh-sync-remote: ${path} must be a string`)
   }
-  note(sources, path, fallback === undefined ? 'unset' : 'default')
-  return fallback
+  note(sources, path, 'unset')
+  return undefined
 }
 
 /**
@@ -393,18 +391,6 @@ function count(
     )
   }
   return value
-}
-
-/**
- * Read the boolean tunnel switch. Only the literal `true`/`false` and the usual
- * `1/0`, `yes/no`, `on/off` spellings are accepted; anything else is a typo the
- * operator must see rather than a silently enabled tunnel.
- * @param row - plain row config.
- * @param sources - optional accumulator recording which layer answered.
- * @returns the resolved boolean, or undefined when the row names none.
- */
-function flag(row: RowConfig, sources?: Provenance): boolean | undefined {
-  return booleanField(row, 'tunnel.enabled', sources)
 }
 
 /**
@@ -494,7 +480,7 @@ export function resolveConfig(raw: RowConfig = {}, sources?: Provenance): Resolv
   const vpsHost = text(row, 'tunnel.host', sources)
   const vpsUser = text(row, 'tunnel.user', sources)
   const vpsKey = text(row, 'tunnel.privateKeyFile', sources)
-  const tunnelEnabled = flag(row, sources) ?? (vpsHost !== undefined && vpsUser !== undefined && vpsKey !== undefined)
+  const tunnelEnabled = booleanField(row, 'tunnel.enabled', sources) ?? (vpsHost !== undefined && vpsUser !== undefined && vpsKey !== undefined)
   if (sources !== undefined && sources['tunnel.enabled'] === 'unset') {
     note(sources, 'tunnel.enabled', 'default')
   }
@@ -576,29 +562,4 @@ export function provenance(raw: RowConfig = {}): Provenance {
     // settings page can show the values that are already valid.
   }
   return sources
-}
-
-/**
- * Render the resolved settings for a log line, including the values the operator
- * cannot set.
- * @param config - resolved settings.
- * @returns a plain, loggable object.
- */
-export function describeConfig(config: ResolvedConfig): Record<string, unknown> {
-  return {
-    publicOrigin: config.publicOrigin,
-    rpID: config.rpID,
-    bind: `${config.bindHost}:${String(config.serverPort)}`,
-    web: `http://${config.target.host}:${String(config.target.port)}`,
-    stateFile: config.stateFile,
-    secureCookies: config.secureCookies,
-    tunnel: {
-      enabled: config.tunnel.enabled,
-      remote: config.tunnel.enabled
-        ? `${config.tunnel.user ?? ''}@${config.tunnel.host ?? ''}:${String(config.tunnel.port)}`
-        : null,
-      remoteBind: `${config.tunnel.remoteHost}:${String(config.tunnel.remotePort)}`,
-      privateKeyFile: config.tunnel.privateKeyFile,
-    },
-  }
 }

@@ -43,7 +43,7 @@ const MARGIN = CELL_SIZE * 4
  * @param text - the payload to encode.
  * @returns a standalone `<svg>` document.
  */
-export function qrSvg(text: string): string {
+function qrSvg(text: string): string {
   const code = qrcode(0, LEVEL)
   code.addData(text, 'Byte')
   code.make()

@@ -35,7 +35,6 @@ import {
   serializeCookie,
   verifyEnrollment,
   verifySession,
-  verifyValue,
   type SignedPayload,
 } from './session-cookie.ts'
 import type { ResolvedConfig } from './config.ts'
@@ -405,15 +404,6 @@ export interface GatewayOptions {
    * @param url - the current one-time link, or null when none is pending.
    */
   onEnrollmentChange?: (url: string | null) => void | Promise<void>
-  /**
-   * Deadline for reading one ceremony's JSON body.
-   *
-   * `server.requestTimeout` bounds the whole request, which is too coarse to
-   * reason about here and cannot be tightened without capping large proxied
-   * uploads; a body that dribbles in one byte at a time would otherwise hold a
-   * channel open indefinitely. Defaults to {@link BODY_TIMEOUT_MS}.
-   */
-  bodyTimeoutMs?: number
 }
 
 /** What the startup probe learned from the GUI's own trust fence. */
@@ -450,8 +440,6 @@ export class Gateway {
   private readonly attempts = new Map<string, { since: number; count: number }>()
   private readonly pendingNext = new Map<string, { path: string; expiresAt: number }>()
   private readonly upgraded = new Set<Duplex>()
-  /** Per-ceremony body deadline; see {@link GatewayOptions.bodyTimeoutMs}. */
-  private readonly bodyTimeoutMs: number
   /** The listener; exported reads wait on it through the test harness. */
   readonly server: Server
 
@@ -466,7 +454,6 @@ export class Gateway {
     this.tunnel = options.tunnel ?? null
     this.dshEntry = options.dshEntry ?? null
     this.onEnrollmentChange = options.onEnrollmentChange ?? null
-    this.bodyTimeoutMs = options.bodyTimeoutMs ?? BODY_TIMEOUT_MS
     this.server = createServer((req, res) => { this.dispatch(req, res) })
     // `requestTimeout` bounds *receiving* the request (headers and body), not the
     // response, so it can stay finite without touching the SSE channel or a
@@ -738,8 +725,7 @@ export class Gateway {
       const oldest = this.pendingNext.keys().next()
       if (!oldest.done) this.pendingNext.delete(oldest.value)
     }
-    const payload = verifyValue(session.value, this.store.state.secret)
-    if (payload !== undefined) this.pendingNext.set(payload.nonce, { path, expiresAt: now + NEXT_TTL_MS })
+    this.pendingNext.set(session.nonce, { path, expiresAt: session.expiresAt })
     return serializeCookie(NEXT_COOKIE, session.value, {
       maxAgeSeconds: Math.floor(NEXT_TTL_MS / 1000),
       expiresAt: session.expiresAt,
@@ -756,8 +742,8 @@ export class Gateway {
   takeNext(req: IncomingMessage): string {
     const raw = parseCookieHeader(req.headers.cookie).get(NEXT_COOKIE)
     if (raw === undefined) return '/'
-    const payload = verifyValue(raw, this.store.state.secret)
-    if (payload === undefined || payload.audience !== 'next' || payload.credentialId !== 'next' || payload.expiresAt <= Date.now()) return '/'
+    const payload = verifySession(raw, this.store.state.secret, Date.now(), 'next')
+    if (payload === undefined || payload.credentialId !== 'next') return '/'
     const entry = this.pendingNext.get(payload.nonce)
     if (entry === undefined) return '/'
     this.pendingNext.delete(payload.nonce)
@@ -810,16 +796,6 @@ export class Gateway {
     const method = req.method ?? 'GET'
     if (path === APP_JS_PATH) {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'method not allowed')
-      if (method === 'HEAD') {
-        res.writeHead(200, {
-          'content-type': 'application/javascript; charset=utf-8',
-          'content-length': String(Buffer.byteLength(APP_JS)),
-          'content-security-policy': PAGE_CSP,
-          'cache-control': 'no-store',
-        })
-        res.end()
-        return
-      }
       send(res, 200, APP_JS, 'application/javascript; charset=utf-8', { 'content-security-policy': PAGE_CSP })
       return
     }
@@ -843,7 +819,8 @@ export class Gateway {
       // not cost the operator the link they minted for the right one. `add=1` is
       // the explicit exception: registering a second passkey (a security key
       // beside Windows Hello) from a signed-in browser.
-      if (this.authorized(req) && url.searchParams.get('add') !== '1') {
+      const signedIn = this.authorized(req)
+      if (signedIn && url.searchParams.get('add') !== '1') {
         res.writeHead(303, { location: this.takeNext(req), 'cache-control': 'no-store' })
         res.end()
         return
@@ -851,15 +828,14 @@ export class Gateway {
       const token = url.searchParams.get('token')
       if (token !== null) {
         // Sweep an expired link first, then compare against what is left.
-        this.enrollmentUrl()
+        this.sweepEnrollment()
         const pending = this.pending
         if (pending === null || !secretEquals(token, pending.token)) {
           send(res, 403, 'this enrollment link is no longer valid; it works once, for ten minutes, and must be minted again in DSH → Settings → Remote access\n')
           return
         }
         const grant = createSession(this.store.state.secret, { ttlMs: ENROLL_TTL_MS, credentialId: 'enrollment', audience: 'enrollment' })
-        const payload = verifyValue(grant.value, this.store.state.secret)
-        if (payload !== undefined) this.grants.set(payload.nonce, grant.expiresAt)
+        this.grants.set(grant.nonce, grant.expiresAt)
         res.setHeader('set-cookie', serializeCookie(ENROLL_COOKIE, grant.value, {
           maxAgeSeconds: Math.floor(ENROLL_TTL_MS / 1000),
           expiresAt: grant.expiresAt,
@@ -869,7 +845,7 @@ export class Gateway {
         sendHtml(res, 200, renderPage('enroll', this.config.publicOrigin))
         return
       }
-      if (!this.enrollmentGrant(req) && !this.authorized(req)) {
+      if (!this.enrollmentGrant(req) && !signedIn) {
         send(res, 403, 'enrollment needs a one-time link; mint one in DSH → Settings → Remote access\n')
         return
       }
@@ -936,7 +912,7 @@ export class Gateway {
     if (path === PASSKEYS_REMOVE_PATH) {
       if (method !== 'POST') throw new HttpError(405, 'method not allowed')
       if (!this.authorized(req)) throw new HttpError(401, 'sign in before managing passkeys')
-      const body = await readJsonBody(req, this.bodyTimeoutMs)
+      const body = await readJsonBody(req, BODY_TIMEOUT_MS)
       const removed = await this.passkeys.remove(String(body.id ?? ''))
       send(res, 200, JSON.stringify({ ok: true, removed }), 'application/json; charset=utf-8')
       return
@@ -997,7 +973,7 @@ export class Gateway {
    * @param path - the gateway path naming the step.
    */
   async ceremony(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
-    const body = await readJsonBody(req, this.bodyTimeoutMs)
+      const body = await readJsonBody(req, BODY_TIMEOUT_MS)
     if (path === `${AUTH_PATH}/options`) {
       const started = await this.passkeys.beginAuthentication()
       send(res, 200, JSON.stringify(started), 'application/json; charset=utf-8')

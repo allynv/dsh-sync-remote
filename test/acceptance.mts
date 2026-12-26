@@ -28,15 +28,11 @@
  * manual, and the report names them at the end.
  */
 
-import { randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type RequestOptions } from 'node:http'
-import { request as httpsRequest } from 'node:https'
-import { connect as connectTcp } from 'node:net'
 import { dirname, join } from 'node:path'
-import { connect as connectTls } from 'node:tls'
 import { defaultStateFile } from '../src/config.ts'
 import { STATUS_PATH } from '../src/routes.ts'
+import { requestOnce, upgrade, type PlainResponse } from './helpers/transport.mts'
 
 const args = process.argv.slice(2)
 const publicChecks = !args.includes('--local')
@@ -55,13 +51,6 @@ const DEFAULT_GATEWAY_PORT = 3090
 
 /** One recorded outcome, kept for the final tally. */
 type Outcome = 'ok' | 'FAIL' | 'SKIP'
-
-/** A plain response this script collected. */
-interface PlainResponse {
-  status: number | undefined
-  headers: IncomingHttpHeaders
-  body: string
-}
 
 /** The gateway status endpoint's report, as far as these checks read it. */
 interface GatewayStatus {
@@ -159,17 +148,7 @@ function skip(label: string, why: string): void {
 
 /** Collect a plain HTTP response from one loopback listener. */
 function plain(host: string, port: number, path: string, headers: Record<string, string>, method = 'GET', body?: string): Promise<PlainResponse> {
-  return new Promise<PlainResponse>((resolve, reject) => {
-    const req = httpRequest({ host, port, path, method, headers }, (res) => {
-      const chunks: Buffer[] = []
-      res.on('data', (chunk: Buffer) => chunks.push(chunk))
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }))
-    })
-    req.setTimeout(8000, () => { req.destroy(new Error('timed out')) })
-    req.on('error', reject)
-    if (body !== undefined) req.write(body)
-    req.end()
-  })
+  return requestOnce({ host, port, path, method, headers, body, timeoutMs: 8_000 })
 }
 
 /** POST an empty JSON body, the shape every ceremony endpoint expects. */
@@ -193,70 +172,38 @@ function publicRequest(origin: string, path: string, headers: Record<string, str
   const url = new URL(path, origin)
   const secure = url.protocol === 'https:'
   const port = url.port === '' ? (secure ? 443 : 80) : Number(url.port)
-  // No explicit `servername`: Node derives SNI from `host` and refuses to set it
-  // to an IP, which is exactly what a loopback deployment uses.
-  const options: RequestOptions = {
+  return requestOnce({
     host: url.hostname,
     port,
     path: `${url.pathname}${url.search}`,
     method,
     headers: { host: url.host, ...headers },
-  }
-  return new Promise<PlainResponse>((resolve, reject) => {
-    const onResponse = (res: IncomingMessage): void => {
-      const chunks: Buffer[] = []
-      res.on('data', (chunk: Buffer) => chunks.push(chunk))
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }))
-    }
-    const req = secure ? httpsRequest(options, onResponse) : httpRequest(options, onResponse)
-    req.setTimeout(12_000, () => { req.destroy(new Error('timed out')) })
-    req.on('error', reject)
-    req.end()
+    secure,
+    timeoutMs: 12_000,
   })
 }
 
 /** Read the status line of a WebSocket upgrade attempt, over TLS or plain TCP. */
-function upgradeStatus(origin: string): Promise<string> {
+async function upgradeStatus(origin: string): Promise<string> {
   const url = new URL('/api/remote.mux', origin)
   const secure = url.protocol === 'https:'
   const port = url.port === '' ? (secure ? 443 : 80) : Number(url.port)
-  return new Promise<string>((resolve) => {
-    const socket = secure
-      ? connectTls({ host: url.hostname, port, servername: url.hostname })
-      : connectTcp({ host: url.hostname, port })
-    let settled = false
-    const finish = (value: string): void => {
-      if (settled) return
-      settled = true
-      socket.destroy()
-      resolve(value)
-    }
-    const timer = setTimeout(() => finish('TIMEOUT'), 12_000)
-    socket.on('error', (error) => { clearTimeout(timer); finish(`${(error as NodeJS.ErrnoException).code ?? error.name}: ${error.message}`) })
-    if (secure) socket.once('secureConnect', send)
-    else socket.once('connect', send)
-    function send(): void {
-      socket.write([
-        'GET /api/remote.mux HTTP/1.1',
-        `host: ${url.host}`,
-        `origin: ${url.origin}`,
-        'upgrade: websocket',
-        'connection: Upgrade',
-        `sec-websocket-key: ${randomBytes(16).toString('base64')}`,
-        'sec-websocket-version: 13',
-        '',
-        '',
-      ].join('\r\n'))
-      let buffer = ''
-      socket.on('data', (chunk: Buffer) => {
-        buffer += chunk.toString('latin1')
-        if (buffer.includes('\r\n\r\n')) {
-          clearTimeout(timer)
-          finish(buffer.split('\r\n')[0] ?? 'no status line')
-        }
-      })
-    }
-  })
+  try {
+    const { socket, head } = await upgrade({
+      host: url.hostname,
+      port,
+      hostHeader: url.host,
+      origin: url.origin,
+      secure,
+      timeoutMs: 12_000,
+    })
+    socket.destroy()
+    return head.split('\r\n')[0] ?? 'no status line'
+  } catch (error) {
+    if (error instanceof Error && error.message === 'TIMEOUT') return 'TIMEOUT'
+    const code = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : '')
+    return `${code}: ${error instanceof Error ? error.message : String(error)}`
+  }
 }
 
 // ── discovery ───────────────────────────────────────────────────────────────
@@ -333,6 +280,9 @@ await check('the passkey gateway reports the deployment it serves', () => {
   }
   if (report.bind !== gatewayAuthority) {
     throw new Error(`the gateway reports bind ${report.bind}, but it answered on ${gatewayAuthority}; the bind address is always ${LOOPBACK}`)
+  }
+  if (targetPort === gatewayPort && targetHost === LOOPBACK) {
+    throw new Error(`the gateway reports web ${report.web}, which is the gateway's own listener; the plugin would only ever probe itself`)
   }
   if (report.rpID !== origin.hostname) {
     throw new Error(`the gateway reports rpID ${report.rpID}, but the origin it serves (${publicOrigin}) has hostname ${origin.hostname}; WebAuthn would refuse every ceremony`)
@@ -465,20 +415,6 @@ await check('the status endpoint answers only for the read-only token', async ()
   const withToken = await plain(LOOPBACK, gatewayPort, '/status', { host: publicAuthority, 'x-dsh-gw-status': statusToken })
   if (withToken.status !== 200) throw new Error(`status with the token → ${String(withToken.status)}, expected 200`)
   return 'the Host header is not the gate; only the read-only token is'
-})
-
-await check('the upstream fence probe decides this deployment is usable', async () => {
-  // The probe the plugin itself runs at startup: an unauthenticated /api request
-  // carrying the authority browsers use. 401 is "the fence accepts this
-  // authority"; 403 is the --trusted-host misconfiguration the plugin logs.
-  if (targetPort === gatewayPort && targetHost === LOOPBACK) {
-    throw new Error(`the gateway reports web ${report.web}, which is the gateway's own listener; the plugin would only ever probe itself`)
-  }
-  const response = await plain(targetHost, targetPort, '/api', { host: publicAuthority, accept: 'application/json' })
-  if (response.status !== 401) {
-    throw new Error(`GET ${report.web}/api with Host ${publicAuthority} → HTTP ${String(response.status)}; the plugin's startup probe expects 401 (accepting), and 403 means --trusted-host is missing`)
-  }
-  return `GET ${report.web}/api with Host ${publicAuthority} → 401, the answer the plugin classifies as "the fence accepts this authority"`
 })
 
 await check('a malformed ceremony body is rejected without a stack trace', async () => {

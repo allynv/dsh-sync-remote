@@ -20,6 +20,20 @@ export interface Logger {
   error(message: string): void
 }
 
+/** What DSH itself was launched with: `--trusted-host` and `--public-url`. */
+export interface LaunchFacts {
+  /** Authorities `--trusted-host` declared, in argument order. */
+  trustedHosts: string[]
+  /** The advertised public root from `--public-url`, or null when not given. */
+  publicUrl: string | null
+}
+
+/** What the local GUI answered when asked about the public authority. */
+export interface FenceAnswer {
+  authority: string
+  status: number
+}
+
 /** One registered authenticator, as stored in the state file. */
 export interface PasskeyRecord {
   /** WebAuthn credential ID, base64url. */

@@ -23,7 +23,6 @@ import type {
   PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON,
   RegistrationResponseJSON,
-  UserVerificationRequirement,
 } from '@simplewebauthn/server'
 import { fromBase64Url, toBase64Url } from './encoding.ts'
 import type { StateStore } from './state.ts'
@@ -57,7 +56,6 @@ export interface PasskeyServiceOptions {
   state: StateDocument
   store: StateStore
   log: Logger
-  userVerification?: UserVerificationRequirement
 }
 
 /**
@@ -74,7 +72,6 @@ export class PasskeyService {
   private readonly state: StateDocument
   private readonly store: StateStore
   private readonly log: Logger
-  private readonly userVerification: UserVerificationRequirement
   private readonly ceremonies = new Map<string, Ceremony>()
 
   /**
@@ -87,8 +84,6 @@ export class PasskeyService {
     this.state = options.state
     this.store = options.store
     this.log = options.log
-    this.userVerification = options.userVerification ?? 'required'
-    this.ceremonies = new Map()
   }
 
   /** @returns whether at least one passkey is registered. */
@@ -156,7 +151,7 @@ export class PasskeyService {
       })),
       authenticatorSelection: {
         residentKey: 'preferred',
-        userVerification: this.userVerification,
+        userVerification: 'required',
       },
       timeout: 60_000,
     })
@@ -186,7 +181,7 @@ export class PasskeyService {
       expectedOrigin: this.origin,
       expectedRPID: this.rpID,
       requireUserPresence: true,
-      requireUserVerification: this.userVerification === 'required',
+      requireUserVerification: true,
     })
     if (!verification.verified) {
       throw new CeremonyError('the authenticator response was not verified')
@@ -227,7 +222,7 @@ export class PasskeyService {
         id: entry.id,
         transports: entry.transports.length > 0 ? entry.transports : undefined,
       })),
-      userVerification: this.userVerification,
+      userVerification: 'required',
       timeout: 60_000,
     })
     const ceremonyId = randomUUID()
@@ -275,7 +270,7 @@ export class PasskeyService {
         counter: stored.counter,
         transports: stored.transports.length > 0 ? stored.transports : undefined,
       },
-      requireUserVerification: this.userVerification === 'required',
+      requireUserVerification: true,
     })
     if (!verification.verified) {
       throw new CeremonyError('the authenticator response was not verified')

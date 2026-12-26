@@ -16,7 +16,7 @@
 
 import { LOOPBACK, RP_NAME, defaultStateFile, type Provenance, type ResolvedConfig } from './config.ts'
 import type { TunnelSnapshot } from './tunnel.ts'
-import type { PasskeySummary } from './types.ts'
+import type { FenceAnswer, LaunchFacts, PasskeySummary } from './types.ts'
 
 /** One effective value, keyed by its dotted form path. */
 export type EffectiveValue = string | number | boolean | null
@@ -111,7 +111,7 @@ export interface SyncRemoteStatus {
      * fact that turns "the fence refused this Host" into "you passed a different
      * --trusted-host" is this list.
      */
-    launch: { trustedHosts: string[]; publicUrl: string | null } | null
+    launch: LaunchFacts | null
   }
 }
 
@@ -137,9 +137,9 @@ export interface StatusInput {
   /** Whether the gateway listener is up. */
   gatewayListening: boolean
   tunnel: TunnelSnapshot | null
-  fence: { authority: string; status: number } | null
+  fence: FenceAnswer | null
   /** `dsh web` launch facts, or null when the Host does not expose them. */
-  launch: { trustedHosts: string[]; publicUrl: string | null } | null
+  launch: LaunchFacts | null
 }
 
 /**
@@ -150,7 +150,7 @@ export interface StatusInput {
 export function buildStatus(input: StatusInput): SyncRemoteStatus {
   const { resolved } = input
   const effective: Record<string, EffectiveValue> = {}
-  const sources: Record<string, unknown> = { ...input.sources }
+  const sources: Provenance = { ...input.sources }
   if (resolved !== null) {
     effective.publicOrigin = resolved.publicOrigin
     effective.serverPort = resolved.serverPort
@@ -176,7 +176,7 @@ export function buildStatus(input: StatusInput): SyncRemoteStatus {
     configured: input.configured,
     configError: input.configError,
     effective,
-    sources: sources as SyncRemoteStatus['sources'],
+    sources,
     info: {
       bind: resolved === null ? null : `${LOOPBACK}:${String(resolved.serverPort)}`,
       web: resolved === null ? null : `http://${LOOPBACK}:${String(resolved.target.port)}`,
