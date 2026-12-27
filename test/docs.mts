@@ -179,7 +179,7 @@ await check('facts that prevent misdeployment are still stated', () => {
       '运行期不做巡检',
       '只能在本机',
       '不支持子路径',
-      '最后一个 Passkey 不能删',
+      '最后一个 Passkey 也可以删除',
       '10 分钟',
       '本机必须能访问',
       '默认关闭',

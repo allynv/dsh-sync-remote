@@ -150,6 +150,10 @@ function captureConsole(lines: string[]): () => void {
     console.log = originals.log
     console.warn = originals.warn
     console.error = originals.error
+    // Leave no listener behind per completed check: without this every
+    // captureConsole() call accumulates on `process` and the suite's later
+    // console capture starts failing on Node's MaxListenersExceededWarning.
+    process.off('exit', restore)
   }
   // A check that dies before its `finally` must not swallow every later line.
   process.once('exit', restore)
@@ -853,6 +857,27 @@ await check('state files round-trip and refuse a corrupt document', async () => 
   const notJson = join(workdir, 'notjson.json')
   await writeFile(notJson, 'nope', 'utf8')
   await assert.rejects(() => loadState(notJson), /not valid JSON/)
+})
+
+await check('the last registered passkey can be removed and the empty list persists', async () => {
+  const file = join(workdir, 'remove-last.json')
+  const store = new StateStore(file)
+  const state = await store.load()
+  state.passkeys.push({
+    id: 'only-credential', publicKey: 'AAAA', counter: 0, transports: [], label: 'only device', createdAt: 1,
+    lastUsedAt: null, deviceType: null, backedUp: null,
+  })
+  await store.persist()
+  const config = testConfig({ publicOrigin: 'https://dsh.example.test', stateFile: file })
+  const passkeys = new PasskeyService({ rpID: config.rpID, rpName: config.rpName, origin: config.publicOrigin, state, store, log: silentLog })
+  assert.equal(await passkeys.remove('missing'), false, 'an unknown id is still not removed')
+  assert.equal(passkeys.enrolled, true)
+  assert.equal(await passkeys.remove('only-credential'), true, 'the last credential must be removable')
+  assert.equal(passkeys.enrolled, false)
+  assert.deepEqual(state.passkeys, [])
+  const reloaded = await loadState(file)
+  assert.deepEqual(reloaded.passkeys, [], 'the empty list must be persisted')
+  assert.equal(await passkeys.remove('only-credential'), false, 'removing an already removed id is a no-op')
 })
 
 // ── the tunnel's decisions ──────────────────────────────────────────────────
@@ -2504,6 +2529,116 @@ await check('a registered gateway mints nothing until the settings page asks', a
   }
 })
 
+await check('removing the last device retires its pending link and allows minting again', async () => {
+  const home = join(workdir, 'home-remove-last')
+  const stateFile = await seedPasskey(home, 3)
+  const enrollFile = join(dirname(stateFile), 'enroll-url.txt')
+  const freePort = await serverPortForTest()
+  const { context, effects, routes, release, connect } = harnessContext()
+  try {
+    await applyAtHome(home, context, gatewayRow(freePort, upstreamPort))
+    connect()
+    const statusRoute = routes.find(route => route.path === STATUS_PATH)
+    const mintRoute = routes.find(route => route.path === ENROLL_MINT_PATH)
+    const removeRoute = routes.find(route => route.path === PASSKEY_REMOVE_PATH)
+    assert.ok(statusRoute !== undefined && mintRoute !== undefined && removeRoute !== undefined)
+
+    const minted = await mintRoute.fetch(new Request(`https://dsh.example.test${ENROLL_MINT_PATH}`, { method: 'POST' }))
+    assert.equal(minted.status, 200)
+    const first = await minted.json() as { url: string, qr: string }
+    assert.equal((await readFile(enrollFile, 'utf8')).trim(), first.url)
+    const firstPath = new URL(first.url).pathname + new URL(first.url).search
+    const reachable = await request(freePort, {
+      path: firstPath,
+      headers: { host: 'dsh.example.test', accept: 'text/html' },
+    })
+    assert.equal(reachable.status, 200, 'the link minted before the removal must work')
+
+    const removal = await removeRoute.fetch(new Request(`https://dsh.example.test${PASSKEY_REMOVE_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'seeded-credential' }),
+    }))
+    assert.equal(removal.status, 200, 'the last device must be removable')
+    assert.deepEqual(await removal.json(), { ok: true })
+
+    const payload = await statusRoute.fetch(new Request(`https://dsh.example.test${STATUS_PATH}`))
+      .then(response => response.json()) as { passkeys: unknown[], enrollment: { enrolled: boolean, pending: boolean } }
+    assert.deepEqual(payload.passkeys, [])
+    assert.equal(payload.enrollment.enrolled, false)
+    assert.equal(payload.enrollment.pending, false, 'a pending link must be retired with the last passkey')
+    assert.deepEqual((await loadState(stateFile)).passkeys, [])
+    await assert.rejects(() => stat(enrollFile), /ENOENT/)
+
+    const stale = await request(freePort, {
+      path: firstPath,
+      headers: { host: 'dsh.example.test', accept: 'text/html' },
+    })
+    assert.equal(stale.status, 403, 'the retired link must stop working')
+
+    const reminted = await mintRoute.fetch(new Request(`https://dsh.example.test${ENROLL_MINT_PATH}`, { method: 'POST' }))
+    assert.equal(reminted.status, 200, 'the operator must be able to mint again')
+    const next = await reminted.json() as { url: string, qr: string }
+    assert.notEqual(next.url, first.url)
+    assert.equal((await readFile(enrollFile, 'utf8')).trim(), next.url)
+    const nextPath = new URL(next.url).pathname + new URL(next.url).search
+    const fresh = await request(freePort, {
+      path: nextPath,
+      headers: { host: 'dsh.example.test', accept: 'text/html' },
+    })
+    assert.equal(fresh.status, 200, 'the freshly minted link must work')
+    const after = await statusRoute.fetch(new Request(`https://dsh.example.test${STATUS_PATH}`))
+      .then(response => response.json()) as { enrollment: { enrolled: boolean, pending: boolean } }
+    assert.equal(after.enrollment.pending, true)
+    assert.equal(after.enrollment.enrolled, false)
+  } finally {
+    for (const dispose of effects) await dispose()
+    await assert.rejects(() => stat(enrollFile), /ENOENT/)
+    release()
+  }
+})
+
+await check('removing a non-last device leaves the pending enrollment link alone', async () => {
+  const home = join(workdir, 'home-remove-one-of-two')
+  const stateFile = await seedPasskey(home, 3)
+  const store = new StateStore(stateFile)
+  await store.load()
+  store.state.passkeys.push({
+    id: 'second-credential', publicKey: 'BBBB', counter: 0, transports: [], label: 'second device', createdAt: 2,
+    lastUsedAt: null, deviceType: null, backedUp: null,
+  })
+  await store.persist()
+  const enrollFile = join(dirname(stateFile), 'enroll-url.txt')
+  const freePort = await serverPortForTest()
+  const { context, effects, routes, release, connect } = harnessContext()
+  try {
+    await applyAtHome(home, context, gatewayRow(freePort, upstreamPort))
+    connect()
+    const statusRoute = routes.find(route => route.path === STATUS_PATH)
+    const mintRoute = routes.find(route => route.path === ENROLL_MINT_PATH)
+    const removeRoute = routes.find(route => route.path === PASSKEY_REMOVE_PATH)
+    assert.ok(statusRoute !== undefined && mintRoute !== undefined && removeRoute !== undefined)
+    const minted = await mintRoute.fetch(new Request(`https://dsh.example.test${ENROLL_MINT_PATH}`, { method: 'POST' }))
+      .then(response => response.json()) as { url: string }
+
+    const removal = await removeRoute.fetch(new Request(`https://dsh.example.test${PASSKEY_REMOVE_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'second-credential' }),
+    }))
+    assert.equal(removal.status, 200)
+    const payload = await statusRoute.fetch(new Request(`https://dsh.example.test${STATUS_PATH}`))
+      .then(response => response.json()) as { passkeys: unknown[], enrollment: { enrolled: boolean, pending: boolean } }
+    assert.equal(payload.passkeys.length, 1)
+    assert.equal(payload.enrollment.enrolled, true)
+    assert.equal(payload.enrollment.pending, true, 'a link for another new device must survive')
+    assert.equal((await readFile(enrollFile, 'utf8')).trim(), minted.url)
+  } finally {
+    for (const dispose of effects) await dispose()
+    release()
+  }
+})
+
 await check('retiring a link kills the token and its file', async () => {
   const home = join(workdir, 'home-retire')
   const stateFile = join(home, '.dsh', 'dsh-sync-remote', 'state.json')
@@ -2711,7 +2846,7 @@ await check('apply() wires the settings routes and the sign-in redirect to a con
       body: JSON.stringify({ id: 'whatever' }),
     }))
     assert.equal(removal.status, 400)
-    assert.match(JSON.stringify(await removal.json()), /no such passkey|last passkey/)
+    assert.match(JSON.stringify(await removal.json()), /no such passkey/)
 
     // Nothing is pinned on a disabled tunnel, so there is nothing to forget.
     const forget = await forgetRoute.fetch(new Request(`https://dsh.example.test${TRUST_FORGET_PATH}`, { method: 'POST' }))

@@ -160,6 +160,8 @@ const fetchedPaths: string[] = []
 let testResult: { ok: boolean, error?: string, code?: string, stage?: string, evidence?: string } = { ok: true }
 /** Every candidate the page sent to the test route, so its shape can be asserted. */
 const testBodies: Record<string, unknown>[] = []
+/** Every device-removal body the page sent, for the confirmation checks below. */
+const removeBodies: Record<string, unknown>[] = []
 
 const ctx = {
   effect(factory: () => unknown, label?: string) {
@@ -317,6 +319,10 @@ statusPayload = {
     testBodies.push(JSON.parse(init.body) as Record<string, unknown>)
   }
   if (String(path).includes('enroll.mint')) return { ok: true, status: 200, json: async () => ({ url: 'https://dsh.example.test/auth?token=x', qr: 'data:image/svg+xml;base64,AA', expiresAt: Date.now() + 600_000 }) }
+  if (String(path).includes('passkey.remove')) {
+    if (typeof init?.body === 'string') removeBodies.push(JSON.parse(init.body) as Record<string, unknown>)
+    return { ok: true, status: 200, json: async () => ({ ok: true }) }
+  }
   // The connection test answers both ways: a pass proves the candidate, a
   // failure must stop the write that was waiting on it.
   if (String(path).includes('tunnel.test')) {
@@ -915,6 +921,88 @@ await check('a failure banner labels the raw reason as the raw reason', async ()
   assert.match(text, /原始原因（英文，插件原文）/)
   assert.match(text, /All configured authentication methods failed/)
   await showStatus(saved)
+})
+
+await check('the last registered device can be removed after a second confirmation', async () => {
+  const savedStatus = statusPayload
+  const hint = '删除最后一个设备后，公网入口将没有已注册的 Passkey，需要重新注册才能再次登录。'
+  const single = {
+    ...savedStatus,
+    enrollment: { enrolled: true, pending: false, expiresAt: null },
+    passkeys: [{
+      id: 'cred-last', label: 'XyDesktop', createdAt: 1_798_361_509_447, lastUsedAt: 1_798_361_636_425,
+      deviceType: 'multiDevice', backedUp: true,
+    }],
+  }
+  try {
+    let tree = await showStatus(single)
+    const remove = button(tree, '删除')
+    assert.equal(remove.props.disabled, false, 'the last device must be removable')
+    assert.equal(remove.props.title, hint)
+    assert.ok(renderedText(tree).includes(hint), 'the consequence must be visible without hovering')
+
+    const pathsBefore = fetchedPaths.length
+    const bodiesBefore = removeBodies.length
+    remove.props.onClick()
+    tree = render()
+    assert.ok(renderedText(tree).includes('再点一次确认：删除最后一个设备'))
+    assert.equal(fetchedPaths.length, pathsBefore, 'the first click only arms the confirmation')
+    assert.equal(removeBodies.length, bodiesBefore)
+
+    // The Host empties the list; the next status read reports it.
+    statusPayload = {
+      ...single,
+      enrollment: { enrolled: false, pending: false, expiresAt: null },
+      passkeys: [],
+    }
+    button(tree, '再点一次确认：删除最后一个设备').props.onClick()
+    await settle()
+    assert.equal(removeBodies.length, bodiesBefore + 1)
+    assert.deepEqual(removeBodies[bodiesBefore], { id: 'cred-last' })
+    assert.ok(fetchedPaths.slice(pathsBefore).some(path => path.includes('sync-remote.passkey.remove')),
+      'the confirmed click must POST the Host removal route')
+    tree = render()
+    const text = renderedText(tree)
+    assert.ok(text.includes('已删除最后一个设备'), text)
+    assert.ok(text.includes('旧的注册链接已失效'), text)
+    assert.ok(text.includes('还没有任何设备'), text)
+  } finally {
+    statusPayload = savedStatus
+  }
+})
+
+await check('removing one of several devices keeps the ordinary confirmation', async () => {
+  const savedStatus = statusPayload
+  const hint = '删除最后一个设备后，公网入口将没有已注册的 Passkey，需要重新注册才能再次登录。'
+  const two = {
+    ...savedStatus,
+    enrollment: { enrolled: true, pending: false, expiresAt: null },
+    passkeys: [
+      { id: 'cred-a', label: 'Device A', createdAt: 1, lastUsedAt: null, deviceType: null, backedUp: null },
+      { id: 'cred-b', label: 'Device B', createdAt: 2, lastUsedAt: null, deviceType: null, backedUp: null },
+    ],
+  }
+  try {
+    let tree = await showStatus(two)
+    assert.equal(renderedText(tree).includes(hint), false, 'the last-device warning must not appear with two devices')
+    const bodiesBefore = removeBodies.length
+    button(tree, '删除').props.onClick()
+    tree = render()
+    assert.ok(renderedText(tree).includes('再点一次确认删除'))
+    assert.equal(removeBodies.length, bodiesBefore, 'the first click only arms the confirmation')
+    statusPayload = {
+      ...two,
+      passkeys: [two.passkeys[1]],
+    }
+    button(tree, '再点一次确认删除').props.onClick()
+    await settle()
+    assert.equal(removeBodies.length, bodiesBefore + 1)
+    assert.deepEqual(removeBodies[bodiesBefore], { id: 'cred-a' })
+    const text = renderedText(render())
+    assert.ok(text.includes('已删除该设备。'), text)
+  } finally {
+    statusPayload = savedStatus
+  }
 })
 
 await check('the page polls the status instead of freezing on the first read', () => {

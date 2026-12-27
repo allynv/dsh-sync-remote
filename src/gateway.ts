@@ -914,6 +914,14 @@ export class Gateway {
       if (!this.authorized(req)) throw new HttpError(401, 'sign in before managing passkeys')
       const body = await readJsonBody(req, BODY_TIMEOUT_MS)
       const removed = await this.passkeys.remove(String(body.id ?? ''))
+      if (removed && !this.passkeys.enrolled) {
+        try {
+          await this.retireEnrollment()
+        } catch (error) {
+          // The removal already succeeded; a leftover link file is a warning.
+          logLine(this.log, 'warn', `dsh-sync-remote: could not retire the pending enrollment link after removing the last passkey: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
       send(res, 200, JSON.stringify({ ok: true, removed }), 'application/json; charset=utf-8')
       return
     }

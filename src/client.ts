@@ -429,7 +429,7 @@ window.__ModuleLoader__.load({
       forget: '重新信任',
       forgetDone: '已清除固定的主机密钥，隧道正在重新连接并重新固定。',
       enrollTitle: 'Passkey 设备（公网入口）',
-      enrollHintEmpty: '还没有任何设备。用手机扫下面的二维码即可注册（指纹/面容/PIN）。',
+      enrollHintEmpty: '还没有任何设备。点上方「注册设备二维码」生成一次性链接，再用手机扫码注册（指纹/面容/PIN）。',
       enrollHintMore: '要再给一台设备注册，生成一个一次性链接，用那台设备扫码。',
       enrollScope: '此二维码用于注册这台设备的 Passkey，供公网入口使用；它不是 DSH 登录凭据。',
       mint: '注册设备二维码',
@@ -451,8 +451,10 @@ window.__ModuleLoader__.load({
       lastUsed: '最近使用',
       remove: '删除',
       removeConfirm: '再点一次确认删除',
-      removeLast: '最后一个设备不能删除（否则没人能登录）。',
+      removeConfirmLast: '再点一次确认：删除最后一个设备',
+      removeLast: '删除最后一个设备后，公网入口将没有已注册的 Passkey，需要重新注册才能再次登录。',
       removed: '已删除该设备。',
+      removedLast: '已删除最后一个设备。旧的注册链接已失效，请点上方「注册设备二维码」生成新链接，用新设备扫码注册。',
       sourcePatch: '来自插件配置',
       sourceDefault: '默认值',
       sourceUnset: '未设置',
@@ -570,7 +572,7 @@ window.__ModuleLoader__.load({
       forget: 'Trust again',
       forgetDone: 'The pinned host key was cleared; the tunnel is reconnecting and will pin again.',
       enrollTitle: 'Passkey devices (public entry)',
-      enrollHintEmpty: 'No device yet. Scan the code below with a phone to register (fingerprint / face / PIN).',
+      enrollHintEmpty: 'No device yet. Press “Device registration QR” above to mint a one-time link, then scan it with a phone (fingerprint / face / PIN).',
       enrollHintMore: 'To register another device, mint a one-time link and scan it with that device.',
       enrollScope: 'This QR registers a passkey for this device on the public entry; it is not a DSH sign-in credential.',
       mint: 'Device registration QR',
@@ -592,8 +594,10 @@ window.__ModuleLoader__.load({
       lastUsed: 'last used',
       remove: 'Remove',
       removeConfirm: 'Click again to confirm',
-      removeLast: 'The last device cannot be removed (nobody could sign in).',
+      removeConfirmLast: 'Click again to confirm: remove the last device',
+      removeLast: 'Removing the last device leaves the public entry with no registered passkey; register a new device to sign in again.',
       removed: 'Device removed.',
+      removedLast: 'The last device was removed. The previous enrollment link is no longer valid; press “Device registration QR” above and register a new device.',
       sourcePatch: 'from the plugin row',
       sourceDefault: 'default',
       sourceUnset: 'unset',
@@ -1313,11 +1317,14 @@ window.__ModuleLoader__.load({
             .then(() => { setBusy(false) })
         }
 
-        /** @param id - credential id to remove. */
-        const removePasskey = function (id: string): void {
+        /**
+         * @param id - credential id to remove.
+         * @param last - whether this is the only registered device.
+         */
+        const removePasskey = function (id: string, last: boolean): void {
           if (pendingRemove !== id) { setPendingRemove(id); return }
           setPendingRemove(null)
-          postAction(REMOVE_PATH, { id }, () => { setMessage(t('removed')) })
+          postAction(REMOVE_PATH, { id }, () => { setMessage(t(last ? 'removedLast' : 'removed')) })
         }
 
         const forgetHostKey = function (): void {
@@ -1675,12 +1682,15 @@ window.__ModuleLoader__.load({
                 h('button', {
                   className: 'sr-btn',
                   type: 'button',
-                  disabled: busy || last,
+                  disabled: busy,
                   title: last ? t('removeLast') : '',
-                  onClick: () => { removePasskey(passkey.id) },
-                }, pendingRemove === passkey.id ? t('removeConfirm') : t('remove')),
+                  onClick: () => { removePasskey(passkey.id, last) },
+                }, pendingRemove === passkey.id ? (last ? t('removeConfirmLast') : t('removeConfirm')) : t('remove')),
               ])
             })))
+          }
+          if (status.passkeys.length === 1) {
+            enrollmentCard.push(h('p', { className: 'sr-hint', key: 'last-hint' }, t('removeLast')))
           }
         }
 
