@@ -1809,10 +1809,9 @@ await check('the login page and its script are served with a policy', async () =
   assert.equal(script.status, 200)
   assert.match(script.body, /navigator\.credentials/)
   // The page is open to the whole internet, so it must not carry the enrollment
-  // entrance: not the link shape, not the path, and not where a link comes from. The
-  // token was never in it — this asserts the path and the instructions are not either,
-  // because "where to get the credential" on an anonymous page is the first half of
-  // publishing it.
+  // credential or its location. The status copy may point the operator to the
+  // machine running DSH, but neither response may carry the token, the enrollment
+  // path, the mint control, or an actual link/QR code.
   for (const [what, text] of [['the document', page.body], ['the script', script.body]] as const) {
     assert.equal(text.includes('?token='), false, `${what} must not carry a link shape`)
     assert.equal(text.includes('/auth?token'), false, `${what} must not name the enrollment path`)
@@ -1820,8 +1819,17 @@ await check('the login page and its script are served with a policy', async () =
     assert.equal(text.includes('注册链接'), false, `${what} must not mention an enrollment link`)
     assert.equal(text.includes('生成注册二维码') || text.includes('注册设备二维码'), false, `${what} must not point at the mint button`)
   }
-  // And it still says the true, useful thing: this gateway is not open yet.
-  assert.match(script.body, /还没有注册任何设备/u)
+  // And it says the operator-side fact this state needs: registration is
+  // configured on the machine running DSH.
+  assert.ok(
+    script.body.includes('注册入口要在运行 DSH 的机器上配置二维码或链接'),
+    'the script must carry the operator-side enrollment hint',
+  )
+  assert.equal(
+    script.body.includes('这台网关还没有注册任何设备'),
+    false,
+    'the old enrollment wording must be replaced',
+  )
   const missing = await request(port, { path: '/nope', headers: { host: publicHost } })
   assert.equal(missing.status, 401, 'an unknown path is the GUI\'s business, not a gateway route')
 })

@@ -231,17 +231,17 @@ if (bootstrap && !window.isSecureContext) {
 }
 
 // Nothing registered yet: say so here instead of letting the button fail with a
-// server error. What this page must NOT do is name the enrollment entrance, its path,
-// or where the link comes from: anyone on the internet can open this page, and the
-// one-time link is a credential for taking the gateway over. The three places that
-// carry it are all operator-side — the `dsh` console line, `enroll-url.txt` (0600),
-// and Settings → Remote access on the machine running DSH — and the README's
-// 「开始使用」 section names them. A stranger learns only that this gateway is not
-// open yet, which is visible from the disabled button anyway.
+// server error. The message may name the operator-side location — registration
+// is configured on the machine running DSH — but it must never reveal the
+// enrollment URL or token, the `/auth` path, or a link/QR code itself. Those are
+// a credential for taking the gateway over, and anyone on the internet can open
+// this page. The three places that carry a link are all operator-side — the
+// `dsh` console line, `enroll-url.txt` (0600), and Settings → Remote access on
+// the machine running DSH — and the README's 「开始使用」 section names them.
 const needsEnrollment = bootstrap !== undefined && bootstrap.enrolled !== true && mode !== 'enroll'
 if (needsEnrollment) {
   if (button) button.disabled = true
-  say('这台网关还没有注册任何设备，暂时无法登录。首次注册要在运行 DSH 的那台机器上完成（见 README 的「开始使用」）。', 'error')
+  say('注册入口要在运行 DSH 的机器上配置二维码或链接', 'error')
 }
 
 /** Run the sign-in ceremony. */
